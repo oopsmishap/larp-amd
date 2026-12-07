@@ -124,3 +124,27 @@ pub(crate) fn opt_direct_upload() -> bool {
         "direct GPU_UPLOAD writes for buffer objects and taken buffers",
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::flag_on;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn unset_or_other_values_leave_the_optimization_on() {
+        assert!(flag_on(None));
+        assert!(flag_on(Some(OsStr::new("1"))));
+        assert!(flag_on(Some(OsStr::new("on"))));
+        assert!(flag_on(Some(OsStr::new(""))));
+    }
+
+    #[test]
+    fn zero_or_off_turn_it_off_even_with_spaces() {
+        for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
+            assert!(
+                !flag_on(Some(OsStr::new(v))),
+                "{v:?} should turn the flag off"
+            );
+        }
+    }
+}
