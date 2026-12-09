@@ -8193,6 +8193,19 @@ impl Host {
                     let (Some(f), Some(i)) = (find(&mut seen, &mut seen_idx, from), find(&mut seen, &mut seen_idx, into)) else {
                         continue;
                     };
+                    if f == i {
+                        // Structurally unreachable from `crate::mips::complete` (which always
+                        // allocates a fresh `Arc<Hosted>` for non-`found` changes); whole-resource
+                        // state transitions cannot legally represent a simultaneous source/dest
+                        // self-copy, so refuse it rather than emit an invalid D3D12 transition.
+                        static SAID_SELF_COPY: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !SAID_SELF_COPY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tracing::error!("mips_send: skipping invalid same-resource Op::Copy (said once)");
+                        }
+                        debug_assert_ne!(f, i, "mips_send: Op::Copy from and into must be distinct Hosted textures");
+                        continue;
+                    }
                     steps.push(MipsStep::Copy { from: f, into: i });
                     step_ops.push(op_idx);
                 }
