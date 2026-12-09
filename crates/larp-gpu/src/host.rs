@@ -2515,7 +2515,9 @@ fn create() -> windows::core::Result<Host> {
                 && options[1] != 0
         };
         let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
+        let rdna4 = is_amd && matches!(generation, Some(crate::amdgen::AmdGen::Rdna4));
         larp_shader::emit::set_host_rdna2(rdna2);
+        larp_shader::emit::set_host_rdna4(rdna4);
         let native_half = is_amd && crate::half_probe::matches(&device, &queue).unwrap_or(false);
         let native16_ops = {
             let mut opts4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
@@ -2533,7 +2535,7 @@ fn create() -> windows::core::Result<Host> {
         larp_shader::emit::half_convert::set_native_ops(native_half_ops);
         let native_min_max = is_amd && crate::half_probe::min_max_matches(&device, &queue).unwrap_or(false);
         larp_shader::emit::half_convert::set_native_min_max(native_min_max);
-        tracing::info!(native_half, native_half_ops, native_min_max, "host shader probes");
+        tracing::info!(native_half, native_half_ops, native_min_max, rdna4, "host shader probes");
 
         if is_amd {
             let driver = adapter

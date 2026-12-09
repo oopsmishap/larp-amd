@@ -2367,6 +2367,18 @@ pub fn set_host_rdna2(on: bool) {
     HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is AMD RDNA 4 (RX 9000, `gfx12xx`), by its PCI
+/// device id (`AmdGen::Rdna4`).
+pub fn set_host_rdna4(on: bool) {
+    HOST_RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn host_is_rdna4() -> bool {
+    HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Tells the translator whether the host runs under Wine (`ntdll!wine_get_version`), where
 /// vkd3d-proton compiles shaders instead of Windows `amdxc64.dll`.
 pub fn set_host_wine(on: bool) {
@@ -5648,6 +5660,13 @@ impl<'a> Lower<'a> {
             self.s.m.cmp(c, pred::OEQ, b, zero)
         } else if b_const {
             self.s.m.cmp(c, pred::OEQ, a, zero)
+        } else if host_is_rdna4() {
+            // On RDNA 4 (gfx1201), `min(|a|, |b|) == 0` emits more static instructions
+            // than the two-compare guard (+0.3–0.8% in RGA) because of VOP3/VOPD encoding;
+            // keep the constant-operand fold above and use `a == 0 || b == 0` here.
+            let za = self.s.m.cmp(c, pred::OEQ, a, zero);
+            let zb = self.s.m.cmp(c, pred::OEQ, b, zero);
+            self.s.m.bin(c, Bin::Or, za, zb)
         } else {
             let abs_a = self.unary(6, a);
             let abs_b = self.unary(6, b);
