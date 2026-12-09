@@ -725,6 +725,8 @@ struct Lower<'a> {
     /// Each [`Atom::QuadLive`] as its kill's branch takes it ([`Self::quad_live`]), and
     /// those taken as true there.
     quad_live: HashMap<Value, V>,
+    /// By console block: it lies on a cycle of the control flow ([`Self::in_loop`]).
+    looped: HashMap<usize, bool>,
     quad_live_on: HashSet<Value>,
     /// [`quad_blocks`], made at the first kill.
     quad_whole: Option<Option<Vec<bool>>>,
@@ -2849,6 +2851,17 @@ pub fn host_uses_wave32() -> bool {
     FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
+/// Whether the host's waves are not of 32 lanes (AMD's are of 64; not yet
+/// known, as in `larp translate` without a device, counts as 64), whatever
+/// lane pairing makes of them.
+pub fn host_waves_of_64() -> bool {
+    #[cfg(test)]
+    if let Some(wave32) = TEST_HOST_WAVE32.get() {
+        return !wave32;
+    }
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) != 32
+}
+
 thread_local! {
     /// See [`with_forced_wave32`].
     static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3556,6 +3569,7 @@ impl<'a> Lower<'a> {
             meets: Vec::new(),
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
             quad_live: HashMap::new(),
+            looped: HashMap::new(),
             quad_live_on: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
@@ -7338,8 +7352,31 @@ impl<'a> Lower<'a> {
     /// runs to [`LOOP_LIMIT`] in every such lane: draws of 0.3 to 1.3 s each, then DEVICE_HUNG.
     /// With its own value a helper lane matches in the first pass and leaves; what a helper lane
     /// computes only feeds derivatives, and its stores are dropped.
+    /// Whether console block `b` lies on a cycle of the control flow: it
+    /// reaches itself through its predecessors (found once per block asked).
+    fn in_loop(&mut self, b: usize) -> bool {
+        if let Some(&found) = self.looped.get(&b) {
+            return found;
+        }
+        let blocks = &self.x.p.blocks;
+        let mut seen = vec![false; blocks.len()];
+        let mut work: Vec<usize> = blocks[b].preds.clone();
+        let mut found = false;
+        while let Some(q) = work.pop() {
+            if q == b {
+                found = true;
+                break;
+            }
+            if !std::mem::replace(&mut seen[q], true) {
+                work.extend(&blocks[q].preds);
+            }
+        }
+        self.looped.insert(b, found);
+        found
+    }
+
     fn helper_reads_own(&mut self, own: V, first: V) -> V {
-        if !self.s.pixel {
+        if !self.s.pixel || (host_waves_of_64() && !self.in_loop(self.cur_ir)) {
             return first;
         }
         let c = self.cur;
@@ -10249,6 +10286,8 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let (in_heap, slot, offset) = self.in_heap(entry);
         let at = self.s.m.select(c, in_heap, offset, zero);
+        // (The host keeps a table's constants below `CONSTANTS_REACH`.)
+        self.s.bounded.insert(at);
         let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
@@ -10546,11 +10585,13 @@ impl<'a> Lower<'a> {
             let packed = self.s.m.bin(c, Bin::LShr, index, k27);
             let packed = self.s.m.bin(c, Bin::And, packed, k12);
             let bytes = self.s.m.select(c, in_heap, offset, packed);
+            self.s.shifts.insert(bytes);
             return ViewShift { bytes, maximum: 0xffff_fff0 };
         }
         let (in_heap, slot, offset) = self.in_heap(index);
         let shift = self.shift_at(slot);
         let bytes = self.s.m.select(self.cur, in_heap, offset, shift);
+        self.s.shifts.insert(bytes);
         // A missing table can address other words in the bound scratch chunk.
         // The low 28 bits of every tagged word are a byte offset in units of 16.
         ViewShift { bytes, maximum: 0xffff_fff0 }
@@ -10580,7 +10621,9 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        let v = self.as_int(f);
+        self.s.shifts.insert(v);
+        v
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes

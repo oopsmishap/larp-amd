@@ -92,6 +92,7 @@ fn host_values(hash: &mut blake3::Hasher) {
     // the environment says.
     hash.update(&[
         u8::from(larp_shader::emit::host_uses_wave32()),
+        u8::from(larp_shader::emit::host_waves_of_64()),
         u8::from(larp_shader::emit::bvh_fences_enabled()),
         u8::from(larp_shader::emit::heap_first_lane()),
         u8::from(larp_shader::emit::half_convert::native()),
