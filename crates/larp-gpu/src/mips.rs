@@ -1628,6 +1628,7 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_BYTES_ATOMIC.store(self.kept_bytes, std::sync::atomic::Ordering::Relaxed);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -1649,6 +1650,7 @@ impl Store {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_BYTES_ATOMIC.store(self.kept_bytes, std::sync::atomic::Ordering::Relaxed);
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -1672,6 +1674,7 @@ impl Store {
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        KEPT_BYTES_ATOMIC.store(self.kept_bytes, std::sync::atomic::Ordering::Relaxed);
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -1703,7 +1706,11 @@ impl Store {
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        // Trim kept mip textures (Class::Cache) before VRAM crosses the 80%
+        // placement threshold (`cardmem::may_place`) so cached textures never
+        // starve live `Pool::Copies` buffers out of VRAM or push into WDDM paging.
+        let trim_target = f.target().min(f.budget / 10 * 8);
+        let asked = f.used.saturating_add(f.reserve()).saturating_sub(trim_target);
         if asked == 0 {
             return;
         }
@@ -1729,6 +1736,7 @@ impl Store {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        KEPT_BYTES_ATOMIC.store(self.kept_bytes, std::sync::atomic::Ordering::Relaxed);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
@@ -1803,6 +1811,15 @@ mod kept_cap_tests {
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
+}
+
+/// Lock-free mirror of [`Store::kept_bytes`] for [`crate::cardmem::may_place`]
+/// so placement checks never contend on or nest under the mip registry mutex.
+static KEPT_BYTES_ATOMIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Approximate kept mip texture bytes (lock-free).
+pub(crate) fn kept_bytes_fast() -> u64 {
+    KEPT_BYTES_ATOMIC.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The store's look at the card's memory once a submission

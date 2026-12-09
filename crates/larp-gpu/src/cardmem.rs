@@ -241,7 +241,10 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
+    // Exclude droppable kept mip textures (`Class::Cache`) so a full mip cache
+    // never starves higher-priority `Class::Placeable` (`Pool::Copies`) out of VRAM.
+    let working = f.used.saturating_sub(crate::mips::kept_bytes_fast());
+    reserve_placement(&PLACED_SINCE, working, f.budget / 10 * 8, bytes)
 }
 
 fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
