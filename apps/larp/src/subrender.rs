@@ -623,6 +623,16 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
+        // When deferred list translation is active (`LARP_DEFER_LISTS=1|auto`),
+        // background workers already offload D3D12 translation off the title's
+        // recording threads. Keeping the native 5 recording threads leaves the
+        // title's async compute queue enabled and cuts command-list count ~37%.
+        let defer = std::env::var("LARP_DEFER_LISTS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "auto"));
+        if defer {
+            return None;
+        }
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {
