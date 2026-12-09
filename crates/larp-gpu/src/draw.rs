@@ -2241,6 +2241,23 @@ impl Sent {
         }
         (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
+        // A table handle names a slot of a host descriptor heap. One that names none is
+        // not the title's (its tables are translated before they get here): the driver
+        // would read descriptors past the heap and remove the device, as it did at
+        // 0x14cc69000 and 0x1e72a0000. Bind the null slot instead, and say so.
+        let value = if table && !crate::descriptor::host::inside_heap(value) {
+            static OUTSIDE: AtomicU64 = AtomicU64::new(0);
+            let n = OUTSIDE.fetch_add(1, Ordering::Relaxed);
+            if n < 8 || n % 1024 == 0 {
+                tracing::warn!(
+                    "root table {param} at {value:#x} is outside every host descriptor heap ({n} so \
+                     far): the null table is bound in its place"
+                );
+            }
+            crate::descriptor::host::null_table().unwrap_or(value)
+        } else {
+            value
+        };
         let l = &list.list;
         // SAFETY: the caller's.
         unsafe {

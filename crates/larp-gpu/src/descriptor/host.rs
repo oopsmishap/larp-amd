@@ -250,6 +250,19 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
 /// device-removed reports: a shader indexing a heap past its end faults.
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 
+/// Whether host GPU address `va` names a slot of one of the host descriptor heaps.
+pub(crate) fn inside_heap(va: u64) -> bool {
+    let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    ranges.iter().any(|&(start, bytes, _, _)| va >= start && va < start + bytes)
+}
+
+/// The last slot of the host's view heap, kept null: what a table handle that names
+/// no slot of any heap is bound as. `None` before a view heap is made.
+pub(crate) fn null_table() -> Option<u64> {
+    let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    ranges.iter().find(|r| !r.3).map(|&(start, bytes, step, _)| start + bytes - step)
+}
+
 /// For device-removed reports: where host GPU address `va` lies against
 /// the host descriptor heaps.
 pub(crate) fn near_heaps(va: u64) -> String {
