@@ -45,9 +45,10 @@
 //!   reuses an identical dominating load when every path between them stays in
 //!   the same write- and barrier-free memory region.
 //!
-//! - [`WIDE`]: contiguous non-overlapping scalar raw-buffer SRV loads within a
+//! - [`WIDE`]: contiguous non-overlapping scalar raw-buffer loads within a
 //!   block and write-free memory region (up to 4 dwords) are coalesced into a
-//!   single wide `rawBufferLoad` at the earliest load in the run.
+//!   single wide `rawBufferLoad` at the earliest load in the run. Both an SRV's
+//!   and a constant view's reads are raw-buffer reads, and both coalesce.
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -89,8 +90,8 @@ pub const DOM_LOADS: u32 = 512;
 /// Barrier dedup, LICM/LCA handle hoisting, guarded-select narrowing, and
 /// loop-exit-safe wave-uniformity folding.
 pub const WAVE_OPT: u32 = 1024;
-/// Coalesce contiguous scalar raw-buffer SRV loads (up to 4 dwords) within a
-/// block and write-free region.
+/// Coalesce contiguous scalar raw-buffer loads (up to 4 dwords), of an SRV or
+/// of a constant view, within a block and write-free region.
 pub const WIDE: u32 = 2048;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | MASKED_SELECT | FINITE_MUL | DOM_LOADS | WAVE_OPT | WIDE;
@@ -2011,7 +2012,7 @@ impl Module {
 
     /// For a raw-buffer SRV `dx.op.rawBufferLoad.*` (`ResourceProperties` kind
     /// `11`), returns `(func, args, source_handle)` from `annotateHandle`.
-    fn wide_raw_srv_load(
+    fn wide_raw_buffer_load(
         &self,
         i: u32,
         raw_load_fn: &[bool],
@@ -2039,9 +2040,12 @@ impl Module {
         let Const::Aggregate(words) = &self.consts[props as usize].1 else {
             return None;
         };
-        // RawBuffer SRV, no UAV/coherent/ROV flags.
+        // RawBuffer SRV (11) or CBV (13), no UAV/coherent/ROV flags. A
+        // constant view is a raw buffer too, and its reads take the row
+        // stride into the address, so dwords that lie together in it
+        // coalesce as an SRV's do.
         let src = *a.get(1)?;
-        (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
+        matches!(self.int_k(V::Const(*words.first()?)), Some((32, 11 | 13)))
             .then_some((*f, args.as_slice(), src))
     }
 
@@ -2254,7 +2258,7 @@ impl Module {
         let mut narrow_count = 0usize;
         'scan: for blk in &self.blocks {
             for &id in &blk.body {
-                if let Some((_, args, _)) = self.wide_raw_srv_load(id, &raw_load_fn, annotate_fn)
+                if let Some((_, args, _)) = self.wide_raw_buffer_load(id, &raw_load_fn, annotate_fn)
                     && let [_, _, _, elem_off, mask_v, align_v] = args
                     && matches!(
                         elem_off,
@@ -2341,7 +2345,7 @@ impl Module {
                     region_id += 1;
                     continue;
                 }
-                let Some((f, args, _)) = self.wide_raw_srv_load(id, &raw_load_fn, annotate_fn) else {
+                let Some((f, args, _)) = self.wide_raw_buffer_load(id, &raw_load_fn, annotate_fn) else {
                     continue;
                 };
                 if !only_extract_uses[id as usize] {
@@ -6414,6 +6418,68 @@ mod tests {
                 panic!("dxil.dll rejected vectorized loads: {err}");
             }
         }
+    }
+
+    /// A constant view is read through a CBV handle (annotate kind 13), and
+    /// its dwords that lie together coalesce into one wide load, as an SRV's
+    /// do.
+    #[test]
+    fn vectorize_raw_loads_coalesces_constant_view_reads() {
+        let _g = OptGuard::set(true, false);
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let u = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let al4 = s.m.i32(4);
+        let cbv = s.root_cbv_handle(0);
+        let uav = s.root_uav_handle(0);
+
+        let mut vals = Vec::new();
+        for k in [0u32, 4, 8, 12] {
+            let ko = s.m.i32(k);
+            let ld = s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[cbv, ko, u, m1, al4],
+            );
+            vals.push(s.m.extract(b, ld, 0));
+        }
+        let mut sum = vals[0];
+        for &v in &vals[1..] {
+            sum = s.m.bin(b, Bin::Add, sum, v);
+        }
+        let bits = s.m.cast(b, Cast::Bitcast, sum, s.t.i32);
+        let void = s.t.void;
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, zero, u, bits, u, u, u, m1, al4],
+        );
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(ALL);
+
+        let loads: Vec<(u64, u64)> = count_calls(&s.m, "dx.op.rawBufferLoad.f32")
+            .into_iter()
+            .filter_map(|id| match &s.m.insts[id as usize].op {
+                Op::Call(_, args) if args[1] == cbv => {
+                    Some((s.m.int_k(args[2])?.1, s.m.int_k(args[4])?.1))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            loads,
+            vec![(0, 15)],
+            "a constant view's four dwords coalesce into one wide load"
+        );
     }
 }
 
