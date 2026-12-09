@@ -2667,7 +2667,7 @@ mod tests {
     fn init_page(table: &Table, page_idx: usize) {
         let _ = table.0[page_idx].get_or_init(|| TablePage {
             entries: (0..PAGE).map(|_| Entry::default()).collect(),
-            live: AtomicUsize::new(0),
+            live: std::sync::atomic::AtomicU32::new(0),
         });
     }
 
