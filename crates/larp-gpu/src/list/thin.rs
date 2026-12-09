@@ -1357,7 +1357,7 @@ mod table_tests {
     /// Methods of the list table that a list written down may keep as they
     /// are: they do not touch the list's host side, or only for PIX (a
     /// front list has no host list, so its markers are logged only).
-    fn kept_as_is() -> [*const (); 11] {
+    fn kept_as_is() -> [*const (); 6] {
         [
             super::super::list_query as *const (),
             super::super::list_release as *const (),
@@ -1365,11 +1365,6 @@ mod table_tests {
             super::super::list_type as *const (),
             super::super::ignored_state as *const (),
             super::super::driver_hint as *const (),
-            super::super::set_marker as *const (),
-            super::super::begin_event as *const (),
-            super::super::end_event as *const (),
-            super::super::insert_gpu_marker as *const (),
-            super::super::insert_timing_marker as *const (),
         ]
     }
 
@@ -1450,7 +1445,6 @@ mod upload_tests {
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
-            open_events: std::sync::Mutex::new(OpenEvents::default()),
             thin: thin::Front::default(),
         });
         list.thin.closed = true;
