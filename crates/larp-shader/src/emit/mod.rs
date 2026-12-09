@@ -259,7 +259,8 @@ pub fn join_edges() -> bool {
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
 ///   128 eliminates or narrows provably redundant `v_mul_legacy_f32`
-///   zero-guards.
+///   zero-guards, 512 reuses dominated cross-block raw SRV loads across
+///   write- and barrier-free memory regions.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
