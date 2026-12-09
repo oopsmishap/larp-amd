@@ -1716,9 +1716,20 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        // Smooth preemptive trimming below Windows' hard target (`f.target()`)
+        // so a sudden DXGI budget dip drains over a few frames instead of
+        // dropping thousands of textures in a single frame-time spike.
+        let urgent = f.used.saturating_add(f.reserve()) >= f.target();
+        let mut dropped_count = 0usize;
+        let mut dropped_bytes = 0u64;
         while free < asked {
+            if !urgent && (dropped_count >= 128 || dropped_bytes >= 128 * 1024 * 1024) {
+                break;
+            }
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
+            dropped_count += 1;
+            dropped_bytes += bytes;
         }
     }
 
