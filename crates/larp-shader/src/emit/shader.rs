@@ -6,14 +6,10 @@ use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
 /// Filters module optimization passes by host capabilities.
-/// `MASKED_SELECT` stays gated to Wave32 hosts until AMD RDNA Wave64 runtime
-/// A/B validation is completed.
+/// `MASKED_SELECT` is strictly intra-block pure per-lane scalar SSA and
+/// wave-size independent, so it runs on both Wave32 and Wave64 hosts.
 pub(super) fn effective_module_passes(passes: u32) -> u32 {
-    if super::lower::host_uses_wave32() {
-        passes
-    } else {
-        passes & !super::bitcode::opt::MASKED_SELECT
-    }
+    passes
 }
 
 #[cfg(test)]

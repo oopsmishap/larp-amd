@@ -5794,17 +5794,20 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
-    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
-    /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
-    /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
-    /// to a zero either way); an overflow is infinity to nearest, the largest half toward
-    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) on the bits, else to
+    /// nearest even ([`Self::f16_bits_nearest`]): the host's own conversion rounds as it
+    /// likes (D3D lets `f32tof16` round toward zero; NVIDIA's, AMD's and WARP's do). Toward
+    /// zero, f32 denormals read as zero (they round to a zero either way); an overflow is
+    /// the largest half; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         if super::half_convert::native() {
             return self.s.narrow_native(self.cur, f, rtz);
         }
         if super::half_convert::native_ops() && rtz {
             return self.s.narrow_native(self.cur, f, true);
+        }
+        if !rtz {
+            return self.f16_bits_nearest(f);
         }
         let c = self.cur;
         let x = self.as_int(f);
@@ -5816,46 +5819,22 @@ impl<'a> Lower<'a> {
         let abs = self.s.m.bin(c, Bin::And, x, abs_mask);
         let infinity = self.s.m.i32(0x7f80_0000);
         let shift = self.s.m.i32(13);
-        // Cap the exponent before rebiasing: finite overflow gives the largest
-        // finite half toward zero, or infinity to nearest even.
-        let limit = self.s.m.i32(if rtz { 0x477f_e000 } else { 0x4780_0000 });
+        let limit = self.s.m.i32(0x477f_e000);
         let over = self.s.m.cmp(c, pred::IUGT, abs, limit);
         let bounded = self.s.m.select(c, over, limit, abs);
-        let bias = self.s.m.i32(if rtz { 0xc800_0000 } else { 0xc800_0fff });
-        let mut rounded = self.s.m.bin(c, Bin::Add, bounded, bias);
-        if !rtz {
-            let one = self.s.m.i32(1);
-            let low = self.s.m.bin(c, Bin::LShr, bounded, shift);
-            let low = self.s.m.bin(c, Bin::And, low, one);
-            rounded = self.s.m.bin(c, Bin::Add, rounded, low);
-        }
+        let bias = self.s.m.i32(0xc800_0000);
+        let rounded = self.s.m.bin(c, Bin::Add, bounded, bias);
         let mut normal = self.s.m.bin(c, Bin::LShr, rounded, shift);
-        if rtz {
-            let inf = self.s.m.i32(0x7c00);
-            let is_inf = self.s.m.cmp(c, pred::EQ, abs, infinity);
-            normal = self.s.m.select(c, is_inf, inf, normal);
-        }
+        let inf = self.s.m.i32(0x7c00);
+        let is_inf = self.s.m.cmp(c, pred::EQ, abs, infinity);
+        normal = self.s.m.select(c, is_inf, inf, normal);
         let min_normal = self.s.m.i32(0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, abs, min_normal);
-        let den = if rtz {
-            // Only the small case needs this conversion. Bound its input so the
-            // float-to-integer cast is defined for all source bits, including NaNs.
-            let bounded = self.s.m.select(c, small, abs, min_normal);
-            let f = self.as_float(bounded);
-            let scale = self.s.m.f32(16777216.0f32.to_bits());
-            let units = self.s.m.bin(c, Bin::Mul, f, scale);
-            self.s.m.cast(c, Cast::FpToUi, units, self.s.t.i32)
-        } else {
-            // Binary32 values immediately above 0.5 are spaced 2^-24 apart.
-            // Adding the magnitude rounds to the nearest even half-subnormal
-            // significand, including the carry into the smallest normal half.
-            let f = self.as_float(abs);
-            let half = self.s.m.f32(0.5f32.to_bits());
-            let rounded = self.s.m.bin(c, Bin::Add, f, half);
-            let bits = self.as_int(rounded);
-            let mask = self.s.m.i32(0x7ff);
-            self.s.m.bin(c, Bin::And, bits, mask)
-        };
+        let bounded = self.s.m.select(c, small, abs, min_normal);
+        let f = self.as_float(bounded);
+        let scale = self.s.m.f32(16777216.0f32.to_bits());
+        let units = self.s.m.bin(c, Bin::Mul, f, scale);
+        let den = self.s.m.cast(c, Cast::FpToUi, units, self.s.t.i32);
         let finite = self.s.m.select(c, small, den, normal);
         let is_nan = self.s.m.cmp(c, pred::IUGT, abs, infinity);
         let payload = self.s.m.bin(c, Bin::LShr, abs, shift);
@@ -5865,6 +5844,53 @@ impl<'a> Lower<'a> {
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let result = self.s.m.select(c, is_nan, nan, finite);
         self.s.m.bin(c, Bin::Or, sign, result)
+    }
+
+    /// [`Self::f16_bits`] to nearest even, in half the instructions: `|f|` scaled exactly
+    /// (by a power of two) to units of the half's last place in its binade (2^-24 below
+    /// 2^-14) and rounded by `round_ne`, under the binade's exponent bits. Not the host's
+    /// `fptrunc float to half`, whose rounding is its own (WARP's truncates).
+    fn f16_bits_nearest(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        // The f32's exponent bits, at least 2^-14's.
+        let (k23, k113) = (k(self, 23), k(self, 113));
+        let e = self.s.m.bin(c, Bin::LShr, a, k23);
+        let below = self.s.m.cmp(c, pred::IULT, e, k113);
+        let e = self.s.m.select(c, below, k113, e);
+        // 2^(10 - exponent): bits (264 - e) << 23.
+        let k264 = k(self, 264);
+        let scale = self.s.m.bin(c, Bin::Sub, k264, e);
+        let scale = self.s.m.bin(c, Bin::Shl, scale, k23);
+        let scale = self.as_float(scale);
+        let abs = self.as_float(a);
+        let units = self.s.m.bin(c, Bin::Mul, abs, scale);
+        let units = self.unary(26, units);
+        let units = self.s.m.cast(c, Cast::FpToUi, units, self.s.t.i32);
+        let k10 = k(self, 10);
+        let r = self.s.m.bin(c, Bin::Sub, e, k113);
+        let r = self.s.m.bin(c, Bin::Shl, r, k10);
+        let r = self.s.m.bin(c, Bin::Add, r, units);
+        // From 65520 on, infinity (the units of infinity and NaNs are no number).
+        let (big, inf) = (k(self, 0x477F_F000), k(self, 0x7C00));
+        let over = self.s.m.cmp(c, pred::IUGE, a, big);
+        let r = self.s.m.select(c, over, inf, r);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let k13 = k(self, 13);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        let k16 = k(self, 16);
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        self.s.m.bin(c, Bin::Or, r, sign)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
