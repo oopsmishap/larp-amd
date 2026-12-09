@@ -243,6 +243,46 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
     Ok(())
 }
 
+/// Patches the title's built-in temporal upscaler scale (`title+0x28f1e7e`)
+/// from stock `2/3` (`0.6667`) to `1.0` so `upscaler = off` renders at full
+/// native output resolution instead of silently dropping to 66.7% scale.
+/// Skipped on super-ultrawide outputs above 4K pixel count (where full 1.0x
+/// targets can exceed the title's write-combined heap) unless overridden via
+/// `LARP_NATIVE_TEMPORAL_SCALE=1`. Set `LARP_NATIVE_TEMPORAL_SCALE=0` to keep
+/// the console's stock 0.6667 scale.
+pub fn native_temporal_scale(hash: &str, base: usize) {
+    if hash != RETAIL_BUILD {
+        return;
+    }
+    let env = std::env::var("LARP_NATIVE_TEMPORAL_SCALE").ok();
+    match env.as_deref().map(str::trim) {
+        Some("0" | "off" | "OFF" | "false") => return,
+        Some("1" | "on" | "ON" | "true") => {}
+        _ => {
+            if let Some(&(w, h)) = larp_core::NATIVE_OUTPUT.get()
+                && u64::from(w) * u64::from(h) > 3840 * 2160
+            {
+                return;
+            }
+        }
+    }
+    let scale = base + 0x028f_1e7e;
+    let stock_scale = (2.0f32 / 3.0).to_le_bytes();
+    // SAFETY: mapped retail image, verified before patching and before title threads start.
+    unsafe {
+        if (scale as *const [u8; 4]).read_unaligned() != stock_scale {
+            tracing::warn!("hook: temporal upscaler scale at title+0x28f1e7e did not match stock 2/3; left unchanged");
+            return;
+        }
+        match larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes()) {
+            Ok(()) => tracing::info!(
+                "hook: temporal upscaler scale at title+0x28f1e7e patched 0.6667 -> 1.0 (native render resolution with upscaler=off)"
+            ),
+            Err(e) => tracing::warn!("hook: temporal upscaler scale patch failed: {e}"),
+        }
+    }
+}
+
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
 /// pool sizes in the retail build when a custom output resolution is requested,
 /// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
