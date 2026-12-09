@@ -399,7 +399,7 @@ fn drain_held(all: bool) {
                                             }
                                             scan += 1;
                                         }
-                                        Held::Value(wait) => match value_met(*wait) {
+                                        Held::Value(wait) => match value_met(wait) {
                                             None if !all => break,
                                             Some(met_after) => {
                                                 for (b, a) in extra_after.iter_mut().zip(met_after) {
@@ -424,7 +424,7 @@ fn drain_held(all: bool) {
                                 // Drain the already-met waits before the next `Held::Run`.
                                 for _ in 0..scan {
                                     let item = held.remove(0);
-                                    if all && let Held::Value(wait) = item && value_met(wait).is_none() {
+                                    if all && let Held::Value(wait) = item && value_met(&wait).is_none() {
                                         static SEEN: AtomicU64 = AtomicU64::new(0);
                                         if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
                                             tracing::warn!(
