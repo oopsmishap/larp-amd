@@ -2665,7 +2665,10 @@ mod tests {
     }
 
     fn init_page(table: &Table, page_idx: usize) {
-        let _ = table.0[page_idx].get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
+        let _ = table.0[page_idx].get_or_init(|| TablePage {
+            entries: (0..PAGE).map(|_| Entry::default()).collect(),
+            live: AtomicUsize::new(0),
+        });
     }
 
     fn put_entry(
@@ -2686,7 +2689,11 @@ mod tests {
                 .get_or_insert_with(Ranged::default)
                 .insert(idx, 1, a, b);
         }
-        *e.kept.lock().unwrap() = Some(fake_kept(key_val, range));
+        let mut held = e.kept.lock().unwrap();
+        if held.is_none() {
+            table.0[idx as usize / PAGE].get().unwrap().live.fetch_add(1, Release);
+        }
+        *held = Some(fake_kept(key_val, range));
     }
 
     #[test]
@@ -2820,7 +2827,7 @@ mod tests {
             for (p, page) in old_table.0.iter().enumerate() {
                 let Some(page) = page.get() else { continue };
                 swept_pages += 1;
-                for (n, e) in page.iter().enumerate() {
+                for (n, e) in page.entries.iter().enumerate() {
                     let used = e.used.load(Relaxed);
                     if used == 0 {
                         continue;
