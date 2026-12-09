@@ -45,10 +45,14 @@
 //!   reuses an identical dominating load when every path between them stays in
 //!   the same write- and barrier-free memory region.
 //!
+//! - [`WIDE`]: contiguous non-overlapping scalar raw-buffer SRV loads within a
+//!   block and write-free memory region (up to 4 dwords) are coalesced into a
+//!   single wide `rawBufferLoad` at the earliest load in the run.
+//!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use super::{
@@ -78,8 +82,6 @@ pub const FINITE_MUL: u32 = 256;
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// Backward intra-block elision of dead-when-false masked selects.
-/// Currently gated to Wave32 hosts in `shader::Shader::finish` until AMD RDNA
-/// Wave64 runtime validation is added.
 pub const MASKED_SELECT: u32 = 128;
 /// Reuse dominated cross-block raw-buffer SRV loads within a write- and
 /// barrier-free memory region.
@@ -87,8 +89,11 @@ pub const DOM_LOADS: u32 = 512;
 /// Barrier dedup, LICM/LCA handle hoisting, guarded-select narrowing, and
 /// loop-exit-safe wave-uniformity folding.
 pub const WAVE_OPT: u32 = 1024;
+/// Coalesce contiguous scalar raw-buffer SRV loads (up to 4 dwords) within a
+/// block and write-free region.
+pub const WIDE: u32 = 2048;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | MASKED_SELECT | FINITE_MUL | DOM_LOADS | WAVE_OPT;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | MASKED_SELECT | FINITE_MUL | DOM_LOADS | WAVE_OPT | WIDE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -351,7 +356,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | MASKED_SELECT | DOM_LOADS | WAVE_OPT | DEAD) != 0)
+        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | MASKED_SELECT | DOM_LOADS | WAVE_OPT | WIDE | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | MASKED_SELECT | DOM_LOADS | WAVE_OPT) != 0 {
@@ -410,8 +415,20 @@ impl Module {
                     self.prune();
                 }
             }
+            if passes & WIDE != 0 && self.coalesce_raw_loads(effects) {
+                dead_clean = false;
+                self.merge(passes, effects);
+                if passes & FOLD != 0 {
+                    self.prune();
+                }
+            }
             if passes & WAVE_OPT != 0 {
                 self.dedup_barriers(effects);
+            }
+        } else if passes & WIDE != 0 {
+            let effects = effects.as_deref().expect("effects computed");
+            if self.coalesce_raw_loads(effects) {
+                dead_clean = false;
             }
         }
         if passes & FINITE_MUL != 0 && self.simplify_legacy_mul() {
@@ -1992,8 +2009,530 @@ impl Module {
             .then_some((*f, args.as_slice()))
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`FIXED`] and [`DOM_LOADS`]:
-    /// one walk over the dominator tree. Returns whether anything changed.
+    /// For a raw-buffer SRV `dx.op.rawBufferLoad.*` (`ResourceProperties` kind
+    /// `11`), returns `(func, args, source_handle)` from `annotateHandle`.
+    fn wide_raw_srv_load(
+        &self,
+        i: u32,
+        raw_load_fn: &[bool],
+        annotate_fn: Option<u32>,
+    ) -> Option<(u32, &[V], V)> {
+        let annotate_target = annotate_fn?;
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !raw_load_fn[*f as usize] {
+            return None;
+        }
+        let V::Inst(handle) = *args.get(1)? else {
+            return None;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return None;
+        };
+        if *annotate != annotate_target {
+            return None;
+        }
+        let V::Const(props) = *a.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        // RawBuffer SRV, no UAV/coherent/ROV flags.
+        let src = *a.get(1)?;
+        (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
+            .then_some((*f, args.as_slice(), src))
+    }
+
+    /// Sound upper bound for an unsigned 32-bit value, without assuming any
+    /// host wave size or buffer size.
+    fn wide_u32_upper_bound(&self, v: V, binary_i32_fn: Option<u32>, depth: u32) -> u32 {
+        if let Some((32, k)) = self.int_k(v) {
+            return k as u32;
+        }
+        if depth == 0 {
+            return u32::MAX;
+        }
+        let V::Inst(id) = v else {
+            return u32::MAX;
+        };
+        match &self.insts[id as usize].op {
+            Op::Bin(Bin::And, a, b) => self
+                .wide_u32_upper_bound(*a, binary_i32_fn, depth - 1)
+                .min(self.wide_u32_upper_bound(*b, binary_i32_fn, depth - 1)),
+            Op::Bin(Bin::LShr, a, b) => match self.int_k(*b) {
+                Some((_, s)) if s < 32 => {
+                    self.wide_u32_upper_bound(*a, binary_i32_fn, depth - 1) >> (s as u32)
+                }
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::Shl, a, b) => match self.int_k(*b) {
+                Some((_, s)) if s < 32 => {
+                    let s = s as u32;
+                    let ub = self.wide_u32_upper_bound(*a, binary_i32_fn, depth - 1);
+                    if ub <= (u32::MAX >> s) {
+                        ub << s
+                    } else {
+                        u32::MAX
+                    }
+                }
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::UDiv, a, b) => match self.int_k(*b) {
+                Some((_, d)) if d > 0 => {
+                    self.wide_u32_upper_bound(*a, binary_i32_fn, depth - 1) / (d as u32)
+                }
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::URem, a, b) => match self.int_k(*b) {
+                Some((_, d)) if d > 0 => self
+                    .wide_u32_upper_bound(*a, binary_i32_fn, depth - 1)
+                    .min((d as u32) - 1),
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::Add, a, b) | Op::Bin(Bin::Or, a, b) => self
+                .wide_u32_upper_bound(*a, binary_i32_fn, depth - 1)
+                .checked_add(self.wide_u32_upper_bound(*b, binary_i32_fn, depth - 1))
+                .unwrap_or(u32::MAX),
+            Op::Bin(Bin::Mul, a, b) => self
+                .wide_u32_upper_bound(*a, binary_i32_fn, depth - 1)
+                .checked_mul(self.wide_u32_upper_bound(*b, binary_i32_fn, depth - 1))
+                .unwrap_or(u32::MAX),
+            Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
+                Some(bits) if bits < 32 => ((1u64 << bits) - 1) as u32,
+                _ => u32::MAX,
+            },
+            Op::Select(_, t, f) => self
+                .wide_u32_upper_bound(*t, binary_i32_fn, depth - 1)
+                .max(self.wide_u32_upper_bound(*f, binary_i32_fn, depth - 1)),
+            Op::Call(f, args) if Some(*f) == binary_i32_fn => match args.as_slice() {
+                // `dx.op.binary.i32` opcode 40 = UMin, 39 = UMax.
+                [op, a, b] if self.int_k(*op) == Some((32, 40)) => self
+                    .wide_u32_upper_bound(*a, binary_i32_fn, depth - 1)
+                    .min(self.wide_u32_upper_bound(*b, binary_i32_fn, depth - 1)),
+                [op, a, b] if self.int_k(*op) == Some((32, 39)) => self
+                    .wide_u32_upper_bound(*a, binary_i32_fn, depth - 1)
+                    .max(self.wide_u32_upper_bound(*b, binary_i32_fn, depth - 1)),
+                _ => u32::MAX,
+            },
+            _ => u32::MAX,
+        }
+    }
+
+    /// Decomposes a raw-buffer byte address into `(base, offset, clamp_limit)`.
+    /// Unwraps `dx.op.binary.i32(40 /* UMin */, inner, limit)` emitted by
+    /// `Shader::op` when `inner` is a constant or provably `<= limit` for all
+    /// inputs.
+    fn raw_addr_base_offset(
+        &self,
+        mut v: V,
+        binary_i32_fn: Option<u32>,
+    ) -> Option<(Option<V>, u32, Option<u32>)> {
+        let mut limit: Option<u32> = None;
+        if let Some(bin_fn) = binary_i32_fn
+            && let V::Inst(id) = v
+            && let Op::Call(f, args) = &self.insts[id as usize].op
+            && *f == bin_fn
+            && let [op, a, b] = args.as_slice()
+            && self.int_k(*op) == Some((32, 40))
+        {
+            match (self.int_k(*a), self.int_k(*b)) {
+                (Some((32, ka)), Some((32, kb))) => {
+                    let (ka, kb) = (ka as u32, kb as u32);
+                    return Some((None, ka.min(kb), Some(ka.max(kb))));
+                }
+                (_, Some((32, lim))) => {
+                    let lim = lim as u32;
+                    if self.wide_u32_upper_bound(*a, binary_i32_fn, 6) <= lim {
+                        v = *a;
+                        limit = Some(lim);
+                    } else {
+                        return Some((Some(v), 0, Some(lim)));
+                    }
+                }
+                (Some((32, lim)), _) => {
+                    let lim = lim as u32;
+                    if self.wide_u32_upper_bound(*b, binary_i32_fn, 6) <= lim {
+                        v = *b;
+                        limit = Some(lim);
+                    } else {
+                        return Some((Some(v), 0, Some(lim)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut total_off: u32 = 0;
+        for _ in 0..4 {
+            if let Some((32, k)) = self.int_k(v) {
+                let off = total_off.checked_add(k as u32)?;
+                return Some((None, off, limit));
+            }
+            let V::Inst(id) = v else {
+                break;
+            };
+            match &self.insts[id as usize].op {
+                Op::Bin(Bin::Add, a, b) => {
+                    let (next_v, k) = if let Some((32, k)) = self.int_k(*b) {
+                        (*a, k as u32)
+                    } else if let Some((32, k)) = self.int_k(*a) {
+                        (*b, k as u32)
+                    } else {
+                        break;
+                    };
+                    let Some(sum) = total_off.checked_add(k) else {
+                        break;
+                    };
+                    total_off = sum;
+                    v = next_v;
+                }
+                Op::Bin(Bin::Or, a, b) => {
+                    let (next_v, k) = if let Some((32, k)) = self.int_k(*b) {
+                        (*a, k as u32)
+                    } else if let Some((32, k)) = self.int_k(*a) {
+                        (*b, k as u32)
+                    } else {
+                        break;
+                    };
+                    if k == 0 || self.low_zero_bits(next_v) >= (32 - k.leading_zeros()) {
+                        let Some(sum) = total_off.checked_add(k) else {
+                            break;
+                        };
+                        total_off = sum;
+                        v = next_v;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Some((Some(v), total_off, limit))
+    }
+
+    fn low_zero_bits(&self, v: V) -> u32 {
+        if let Some((32, k)) = self.int_k(v) {
+            return (k as u32).trailing_zeros();
+        }
+        let V::Inst(id) = v else {
+            return 0;
+        };
+        match &self.insts[id as usize].op {
+            Op::Bin(Bin::Shl, _, s) => self.int_k(*s).map_or(0, |(_, k)| k.min(32) as u32),
+            Op::Bin(Bin::Mul | Bin::And, a, b) => {
+                let za = self.int_k(*a).map_or(0, |(_, k)| (k as u32).trailing_zeros());
+                let zb = self.int_k(*b).map_or(0, |(_, k)| (k as u32).trailing_zeros());
+                za.max(zb)
+            }
+            _ => 0,
+        }
+    }
+
+    /// [`WIDE`]: merges contiguous non-overlapping raw-buffer SRV `rawBufferLoad`
+    /// calls in the same block and write-free region (up to 4 dwords,
+    /// `mask = 1/3/7`) into a single wide load placed at the earliest load in the run.
+    fn coalesce_raw_loads(&mut self, effects: &[Effect]) -> bool {
+        let mut raw_load_fn = Vec::with_capacity(self.funcs.len());
+        let mut has_raw_load = false;
+        let mut annotate_fn = None;
+        let mut binary_i32_fn = None;
+        for (idx, f) in self.funcs.iter().enumerate() {
+            let name = f.name.as_str();
+            let is_raw = name.starts_with("dx.op.rawBufferLoad.");
+            has_raw_load |= is_raw;
+            raw_load_fn.push(is_raw);
+            if name == "dx.op.annotateHandle" {
+                annotate_fn = Some(idx as u32);
+            } else if name == "dx.op.binary.i32" {
+                binary_i32_fn = Some(idx as u32);
+            }
+        }
+        if !has_raw_load || annotate_fn.is_none() {
+            return false;
+        }
+        let mut narrow_count = 0usize;
+        'scan: for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Some((_, args, _)) = self.wide_raw_srv_load(id, &raw_load_fn, annotate_fn)
+                    && let [_, _, _, elem_off, mask_v, align_v] = args
+                    && matches!(
+                        elem_off,
+                        V::Const(c) if matches!(self.consts[*c as usize].1, Const::Undef)
+                    )
+                    && self.int_k(*align_v) == Some((32, 4))
+                    && matches!(self.int_k(*mask_v), Some((8, 1 | 3 | 7)))
+                {
+                    narrow_count += 1;
+                    if narrow_count >= 2 {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if narrow_count < 2 {
+            return false;
+        }
+        let mut repl_extract: HashMap<(u32, u32), (V, u32)> = HashMap::default();
+        let mut only_extract_uses = vec![true; self.insts.len()];
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(id) = v {
+                        only_extract_uses[id as usize] = false;
+                    }
+                });
+            }
+            for &id in &blk.body {
+                if matches!(self.insts[id as usize].op, Op::Extract(V::Inst(_), 0..=3)) {
+                    continue;
+                }
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        only_extract_uses[src as usize] = false;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(id), _, _)) = blk.term {
+                only_extract_uses[id as usize] = false;
+            }
+        }
+        let i32_ty = self.int(32);
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        let mut def_pos = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &p in &blk.phis {
+                def_block[p as usize] = b;
+            }
+            for (pos, &id) in blk.body.iter().enumerate() {
+                def_block[id as usize] = b;
+                def_pos[id as usize] = pos;
+            }
+        }
+        let is_before = |v: V, b: usize, pos: usize| -> bool {
+            let V::Inst(id) = v else {
+                return true;
+            };
+            (id as usize) < def_block.len()
+                && (def_block[id as usize] != b || def_pos[id as usize] < pos)
+        };
+
+        #[derive(Clone, Copy)]
+        struct Candidate {
+            pos: usize,
+            inst: u32,
+            handle: V,
+            base: Option<V>,
+            off: u32,
+            limit: Option<u32>,
+            width: u32,
+            addr: V,
+        }
+
+        let mut any_changed = false;
+        let num_blocks = self.blocks.len();
+        for b in 0..num_blocks {
+            let body_len = self.blocks[b].body.len();
+            let mut region_id = 0usize;
+            let mut by_key: BTreeMap<(usize, V, Option<V>, u32), Vec<Candidate>> = BTreeMap::new();
+            for pos in 0..body_len {
+                let id = self.blocks[b].body[pos];
+                if self.class(effects, id) == Effect::Writes {
+                    region_id += 1;
+                    continue;
+                }
+                let Some((f, args, _)) = self.wide_raw_srv_load(id, &raw_load_fn, annotate_fn) else {
+                    continue;
+                };
+                if !only_extract_uses[id as usize] {
+                    continue;
+                }
+                let [_, handle, index, elem_off, mask_v, align_v] = args else {
+                    continue;
+                };
+                if !matches!(
+                    elem_off,
+                    V::Const(c) if matches!(self.consts[*c as usize].1, Const::Undef)
+                ) {
+                    continue;
+                }
+                if self.int_k(*align_v) != Some((32, 4)) {
+                    continue;
+                }
+                let Some((8, mask_bits)) = self.int_k(*mask_v) else {
+                    continue;
+                };
+                let width = match mask_bits {
+                    1 => 1,
+                    3 => 2,
+                    7 => 3,
+                    _ => continue,
+                };
+                let Some((base, off, limit)) = self.raw_addr_base_offset(*index, binary_i32_fn)
+                else {
+                    continue;
+                };
+                if base.is_some() && off >= 0x1000_0000 {
+                    continue;
+                }
+                by_key
+                    .entry((region_id, *handle, base, f))
+                    .or_default()
+                    .push(Candidate {
+                        pos,
+                        inst: id,
+                        handle: *handle,
+                        base,
+                        off,
+                        limit,
+                        width,
+                        addr: *index,
+                    });
+            }
+            if by_key.is_empty() {
+                continue;
+            }
+            let mut removed = vec![false; body_len];
+            let mut insertions: Vec<(usize, u32)> = Vec::new();
+            for (_, mut cands) in by_key {
+                if cands.len() < 2 {
+                    continue;
+                }
+                cands.sort_by_key(|c| (c.off, c.pos));
+                let mut i = 0;
+                while i < cands.len() {
+                    let run_start = cands[i].off;
+                    let Some(mut cur_end) = run_start.checked_add(4 * cands[i].width) else {
+                        i += 1;
+                        continue;
+                    };
+                    let mut run = vec![cands[i]];
+                    let mut j = i + 1;
+                    while j < cands.len() && cur_end - run_start < 16 {
+                        if let Some(new_end) = cands[j].off.checked_add(4 * cands[j].width)
+                            && (cands[j].off == cur_end
+                                || cur_end.checked_add(4) == Some(cands[j].off))
+                            && new_end - run_start <= 16
+                        {
+                            cur_end = new_end;
+                            run.push(cands[j]);
+                            j += 1;
+                        } else if cands[j].off < cur_end {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let total_dwords = (cur_end - run_start) / 4;
+                    i = if run.len() >= 2 { j } else { i + 1 };
+                    if run.len() < 2 {
+                        continue;
+                    }
+                    let first_pos = run.iter().map(|c| c.pos).min().unwrap();
+                    let min_cand = run[0];
+                    if !is_before(min_cand.handle, b, first_pos) {
+                        continue;
+                    }
+                    let max_lim = run.iter().filter_map(|c| c.limit).min().unwrap_or(u32::MAX);
+                    if let Some(base) = min_cand.base {
+                        if !is_before(base, b, first_pos) {
+                            continue;
+                        }
+                        // Ensure `base + [run_start .. cur_end)` can neither wrap u32
+                        // nor cross any unwrapped UMin clamp bound.
+                        let ub = self.wide_u32_upper_bound(base, binary_i32_fn, 6);
+                        if !ub.checked_add(cur_end - 4).is_some_and(|hi| hi <= max_lim)
+                            || ub.checked_add(cur_end - 1).is_none()
+                        {
+                            continue;
+                        }
+                    } else if cur_end - 4 > max_lim {
+                        continue;
+                    }
+                    let wide_mask = self.i8(((1u32 << total_dwords) - 1) as u8);
+                    let wide_addr = if min_cand.base.is_none() {
+                        self.i32(min_cand.off)
+                    } else if is_before(min_cand.addr, b, first_pos) {
+                        min_cand.addr
+                    } else if let Some(base) = min_cand.base {
+                        if min_cand.off == 0 {
+                            base
+                        } else {
+                            let off_c = self.i32(min_cand.off);
+                            let add_id = self.insts.len() as u32;
+                            self.insts.push(super::Inst {
+                                ty: i32_ty,
+                                op: Op::Bin(Bin::Add, base, off_c),
+                                flags: 0,
+                            });
+                            insertions.push((first_pos, add_id));
+                            V::Inst(add_id)
+                        }
+                    } else {
+                        continue;
+                    };
+
+                    if let Op::Call(_, ref mut args) = self.insts[min_cand.inst as usize].op {
+                        args[2] = wide_addr;
+                        args[4] = wide_mask;
+                    }
+                    if min_cand.pos != first_pos {
+                        removed[min_cand.pos] = true;
+                        insertions.push((first_pos, min_cand.inst));
+                    }
+                    let wide_v = V::Inst(min_cand.inst);
+                    for c in &run {
+                        let lane_base = (c.off - run_start) / 4;
+                        if c.inst != min_cand.inst {
+                            removed[c.pos] = true;
+                        }
+                        for k in 0..c.width {
+                            let dst_lane = lane_base + k;
+                            if !(c.inst == min_cand.inst && dst_lane == k) {
+                                repl_extract.insert((c.inst, k), (wide_v, dst_lane));
+                            }
+                        }
+                    }
+                    any_changed = true;
+                }
+            }
+            if !removed.iter().any(|&r| r) && insertions.is_empty() {
+                continue;
+            }
+            insertions.sort_by_key(|&(pos, _)| pos);
+            let old_body = std::mem::take(&mut self.blocks[b].body);
+            let mut new_body = Vec::with_capacity(old_body.len() + insertions.len());
+            let mut ins_it = insertions.into_iter().peekable();
+            for (pos, id) in old_body.into_iter().enumerate() {
+                while let Some(&(ins_pos, ins_id)) = ins_it.peek()
+                    && ins_pos == pos
+                {
+                    new_body.push(ins_id);
+                    ins_it.next();
+                }
+                if !removed[pos] {
+                    new_body.push(id);
+                }
+            }
+            for (_, ins_id) in ins_it {
+                new_body.push(ins_id);
+            }
+            self.blocks[b].body = new_body;
+        }
+        if !repl_extract.is_empty() {
+            for inst in &mut self.insts {
+                if let Op::Extract(V::Inst(src), k) = inst.op
+                    && let Some(&(new_v, new_k)) = repl_extract.get(&(src, k))
+                {
+                    inst.op = Op::Extract(new_v, new_k);
+                }
+            }
+        }
+        any_changed
+    }
+
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
+    /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
         if self.blocks.is_empty() {
             return false;
@@ -5863,7 +6402,8 @@ mod tests {
         assert_eq!(masks_for(srv2), vec![3]);
         assert_eq!(masks_for(srv3), vec![1, 1]);
         assert_eq!(masks_for(srv4), vec![1, 1]);
-        assert_eq!(masks_for(srv5), vec![1, 1]);
+        // `WIDE` safely synthesizes `tid_b + 200` before `ld1` (`tid_b <= 255` dominates `ld1`).
+        assert_eq!(masks_for(srv5), vec![3]);
 
         #[cfg(windows)]
         if let Some(path) = Validator::default_path()

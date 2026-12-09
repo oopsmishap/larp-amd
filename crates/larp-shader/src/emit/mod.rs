@@ -258,9 +258,10 @@ pub fn join_edges() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
-///   128 eliminates or narrows provably redundant `v_mul_legacy_f32`
-///   zero-guards, 512 reuses dominated cross-block raw SRV loads across
-///   write- and barrier-free memory regions.
+///   128 elides dead-when-false masked selects, 256 eliminates or narrows
+///   provably redundant `v_mul_legacy_f32` zero-guards, 512 reuses dominated
+///   cross-block raw SRV loads, 1024 deduplicates barriers and folds
+///   wave-uniform ops, 2048 coalesces contiguous scalar raw SRV loads.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
