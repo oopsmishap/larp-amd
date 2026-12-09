@@ -2043,11 +2043,6 @@ struct PresentsAhead {
     air: (u64, u64),
     /// `Present` calls, microseconds: summed, the longest.
     call: (u64, u64),
-    /// The wait for a frame's room before `Present`, microseconds: summed,
-    /// the longest. A swap chain with
-    /// `FRAME_LATENCY_WAITABLE_OBJECT` does not block in `Present`, so the
-    /// standing is here.
-    wait: (u64, u64),
     /// From `Present` returning to the flight landing, microseconds:
     /// landings, summed, the longest.
     land: (u64, u64, u64),
@@ -2060,17 +2055,14 @@ fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
 }
 
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
-/// finished, whose `Present` took `call` after waiting `wait` for a frame's
-/// room.
-fn present_ahead(flown: u64, air: u64, call: std::time::Duration, wait: std::time::Duration) {
+/// finished, whose `Present` took `call`.
+fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     let mut p = presents_ahead();
     let p = p.get_or_insert_with(PresentsAhead::default);
     let us = call.as_micros() as u64;
-    let waited = wait.as_micros() as u64;
     p.presents += 1;
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
-    p.wait = (p.wait.0 + waited, p.wait.1.max(waited));
     p.flying.push_back((flown, std::time::Instant::now()));
 }
 
@@ -2099,14 +2091,11 @@ fn presents_ahead_line() {
     if crate::cardzones::times() {
         tracing::info!(
             "presents sent ahead (LARP_CARD_TIMES): {} since the last line; earlier presents the card had not finished at each: {:.2} on \
-             average, {} at most; the wait for a frame {:.2} ms on average, {:.1} ms the longest; the swap chain's \
-             Present call {:.2} ms on average, {:.1} ms the longest; from that call to the present's flight landing \
-             {:.1} ms on average, {:.1} ms the longest ({} landed)",
+             average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
+             to the present's flight landing {:.1} ms on average, {:.1} ms the longest ({} landed)",
             p.presents,
             p.air.0 as f64 / n,
             p.air.1,
-            p.wait.0 as f64 / n / 1000.0,
-            p.wait.1 as f64 / 1000.0,
             p.call.0 as f64 / n / 1000.0,
             p.call.1 as f64 / 1000.0,
             if p.land.0 == 0 { 0.0 } else { p.land.1 as f64 / p.land.0 as f64 / 1000.0 },
@@ -2116,14 +2105,11 @@ fn presents_ahead_line() {
     } else {
         tracing::debug!(
             "presents sent ahead: {} since the last line; earlier presents the card had not finished at each: {:.2} on \
-             average, {} at most; the wait for a frame {:.2} ms on average, {:.1} ms the longest; the swap chain's \
-             Present call {:.2} ms on average, {:.1} ms the longest; from that call to the present's flight landing \
-             {:.1} ms on average, {:.1} ms the longest ({} landed)",
+             average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
+             to the present's flight landing {:.1} ms on average, {:.1} ms the longest ({} landed)",
             p.presents,
             p.air.0 as f64 / n,
             p.air.1,
-            p.wait.0 as f64 / n / 1000.0,
-            p.wait.1 as f64 / 1000.0,
             p.call.0 as f64 / n / 1000.0,
             p.call.1 as f64 / 1000.0,
             if p.land.0 == 0 { 0.0 } else { p.land.1 as f64 / p.land.0 as f64 / 1000.0 },
@@ -2131,7 +2117,7 @@ fn presents_ahead_line() {
             p.land.0,
         );
     }
-    (p.presents, p.air, p.call, p.wait, p.land) = (0, (0, 0), (0, 0), (0, 0), (0, 0, 0));
+    (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
@@ -14242,55 +14228,13 @@ static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::A
 
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
-///
-/// [`DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`] is what makes the
-/// maximum frame latency settable at all: without it `GetMaximumFrameLatency`
-/// and `SetMaximumFrameLatency` both return `E_INVALIDARG` (measured on an RX
-/// 7900 XTX for three and four buffers, with and without tearing), and the
-/// depth stays at one. With it the default is one and it can be raised.
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    let mut flags =
-        if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
-    // Intel's own swap chain and AMD's frame generation pace themselves.
-    if frame_latency() > 0 && !crate::xefg::on() {
-        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-    }
-    flags
+    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
-}
-
-/// Waits for the swap chain to have room for a frame
-/// ([`DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`]): with the flag
-/// `Present` does not block, so the standing for the card is here, at the
-/// depth [`frame_latency`] sets rather than the one the chain had.
-///
-/// A second bounds the wait, not the frame rate: a chain that never signals
-/// would otherwise hold the title's thread for ever, and a present made
-/// without the room is what the flag's absence did every frame anyway.
-fn wait_for_frame(object: HANDLE) -> std::time::Duration {
-    use windows::Win32::System::Threading::WaitForSingleObject;
-    /// `WAIT_TIMEOUT`.
-    const TIMED_OUT: u32 = 0x102;
-    const A_SECOND: u32 = 1000;
-    /// A chain that did not give a frame's room in a second is not waited
-    /// for again: one such frame is the flag misbehaving, and a second a
-    /// frame would be worse than the depth this replaces.
-    static NO_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if NO_ROOM.load(Ordering::Relaxed) {
-        return std::time::Duration::ZERO;
-    }
-    let began = std::time::Instant::now();
-    // SAFETY: the swap chain's own object, alive while the swap chain is.
-    let waited = unsafe { WaitForSingleObject(object, A_SECOND) };
-    if waited.0 == TIMED_OUT {
-        NO_ROOM.store(true, Ordering::Relaxed);
-        tracing::warn!("swap chain: no frame's room in a second; presenting without the wait from here (said once)");
-    }
-    began.elapsed()
 }
 
 struct Presenter {
@@ -14303,10 +14247,6 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
-    /// With [`DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`]: the object
-    /// that says a frame may be presented. A present does not block with the
-    /// flag, so the waiting is here ([`wait_for_frame`]).
-    waitable: Option<HANDLE>,
     hwnd: HWND,
     meter: Meter,
 }
@@ -16366,17 +16306,13 @@ impl Host {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             {
-                let waited = match p.waitable {
-                    Some(object) => wait_for_frame(object),
-                    None => std::time::Duration::ZERO,
-                };
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 crate::xefg::before_present();
                 presented(p.swap_chain.Present(0, present_flags()));
                 crate::xefg::after_present();
                 if flown != 0 {
-                    present_ahead(flown, air, called.elapsed(), waited);
+                    present_ahead(flown, air, called.elapsed());
                 }
             }
             p.meter.frame(p.hwnd);
@@ -16483,20 +16419,25 @@ impl Host {
                 }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
-            // The maximum frame latency, which only a chain made with
-            // `FRAME_LATENCY_WAITABLE_OBJECT` can be told (`swap_chain_flags`).
-            // The object it hands out is the swap chain's own: not closed here.
-            let latency = frame_latency();
-            let waitable = if latency == 0 || crate::xefg::on() {
-                None
-            } else {
-                let object = swap_chain.GetFrameLatencyWaitableObject();
-                let usable = !object.is_invalid();
-                if usable && let Err(e) = swap_chain.SetMaximumFrameLatency(latency) {
-                    tracing::warn!(error = %e, latency, "swap chain: the maximum frame latency was not set");
-                }
-                usable.then_some(object)
+            let was = swap_chain.GetMaximumFrameLatency().ok();
+            let known = was.is_some();
+            let was = was.unwrap_or(0);
+            let asked = frame_latency();
+            // Never lower what DXGI chose: only a latency under two leaves
+            // the title's thread serialised against the card.
+            let latency = match asked {
+                0 => None,
+                n if !known => Some(n),
+                n if n > was => Some(n),
+                _ => None,
             };
+            let latency = latency.and_then(|n| match swap_chain.SetMaximumFrameLatency(n) {
+                Ok(()) => Some(n),
+                Err(e) => {
+                    tracing::warn!(error = %e, latency = n, "swap chain: the maximum frame latency was not set");
+                    None
+                }
+            });
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -16541,8 +16482,8 @@ impl Host {
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
                 buffers = buffers(),
-                latency = if waitable.is_some() { Some(latency) } else { None },
-                waitable = waitable.is_some(),
+                latency_was = if known { Some(was) } else { None },
+                latency = ?latency,
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
@@ -16553,7 +16494,6 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
-                waitable,
                 hwnd,
                 meter: Meter::new(),
             })
