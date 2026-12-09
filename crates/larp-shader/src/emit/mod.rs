@@ -1656,3 +1656,180 @@ mod no_live_quads_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod listing {
+    //! One program's machine code and SSA form, for writing a replacement of it:
+    //! `LARP_LISTING_CORPUS=<cache>/pipelines/created-shaders.bin LARP_LISTING_HASH=<16 hex>
+    //! LARP_LISTING_OUT=<file> cargo test --release -p larp-shader program_listing -- --ignored`
+
+    #[test]
+    #[ignore]
+    fn program_listing() {
+        use std::fmt::Write as _;
+        let corpus = std::env::var("LARP_LISTING_CORPUS").expect("LARP_LISTING_CORPUS");
+        let want = std::env::var("LARP_LISTING_HASH").expect("LARP_LISTING_HASH");
+        let out = std::env::var("LARP_LISTING_OUT").expect("LARP_LISTING_OUT");
+        let bytes = std::fs::read(&corpus).expect("corpus");
+        assert!(bytes.starts_with(b"VICPSHD1"), "not a created-shaders.bin");
+        let mut at = 8usize;
+        while at + 4 <= bytes.len() {
+            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            let Some(container) = bytes.get(at + 4..at + 4 + len) else { break };
+            at += 4 + len;
+            if blake3::hash(container).to_hex()[..16] != want {
+                continue;
+            }
+            let c = crate::Container::parse(container).expect("container");
+            let p = super::translated_program(&c).expect("program");
+            let mut s = String::new();
+            let _ = writeln!(
+                s,
+                "program {want} stage {:?} wave64 {} vgprs {} code {} bytes",
+                p.stage,
+                p.wave64,
+                p.vgprs,
+                p.code.len()
+            );
+            let _ = writeln!(s, "layout {:?}\nused {:?}\nio {:?}", p.layout, p.used, p.io);
+            match crate::ir::build(&p.code, p.wave64, p.vgprs) {
+                Ok(ir) => {
+                    let _ = writeln!(s, "inputs {:?}", ir.inputs);
+                    for (n, b) in ir.blocks.iter().enumerate() {
+                        let _ = writeln!(
+                            s,
+                            "\nblock {n} at 0x{:x} preds {:?} exit {:?}",
+                            b.offset, b.preds, b.exit
+                        );
+                        for phi in &b.phis {
+                            let _ = writeln!(s, "  phi {:?} = {:?}", phi.reg, phi.value);
+                        }
+                        for i in &b.insts {
+                            let _ = writeln!(
+                                s,
+                                "  {:04x} {:<26} {:08x?}  r{:?} w{:?}",
+                                i.machine.offset,
+                                i.name(),
+                                i.machine.words,
+                                i.reads,
+                                i.writes
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(s, "ir: {e}");
+                    for i in crate::gfx10::decode(&p.code).expect("decode") {
+                        let _ = writeln!(s, "  {:04x} {:<26} {:08x?}", i.offset, i.name().unwrap_or(""), i.words);
+                    }
+                }
+            }
+            std::fs::write(&out, s).expect("write");
+            std::fs::write(format!("{out}.container"), container).expect("container");
+            match super::translate(container) {
+                Ok(t) => println!("dxil {} bytes, user_data {}, samplers {}, root_cbvs {:?}", t.dxil.len(), t.user_data.len(), t.samplers.len(), t.root_cbvs),
+                Err(e) => println!("translate: {e}"),
+            }
+            println!("wrote {out}");
+            return;
+        }
+        panic!("no program {want} in {corpus}");
+    }
+}
+
+#[cfg(test)]
+mod names {
+    //! Names the programs in `LARP_LISTING_HASHES` (comma separated) from the
+    //! strings their containers carry, e.g. `CS_ScreenProbes_ActivateRays_...`:
+    //! `LARP_LISTING_CORPUS=<created-shaders.bin> LARP_LISTING_HASHES=a,b,c
+    //! cargo test --release -p larp-shader program_names -- --ignored --nocapture`
+
+    #[test]
+    #[ignore]
+    fn program_names() {
+        let corpus = std::env::var("LARP_LISTING_CORPUS").expect("LARP_LISTING_CORPUS");
+        let want: Vec<String> = std::env::var("LARP_LISTING_HASHES")
+            .expect("LARP_LISTING_HASHES")
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let bytes = std::fs::read(&corpus).expect("corpus");
+        assert!(bytes.starts_with(b"VICPSHD1"), "not a created-shaders.bin");
+        let mut found = std::collections::BTreeMap::new();
+        let mut at = 8usize;
+        while at + 4 <= bytes.len() {
+            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            let Some(container) = bytes.get(at + 4..at + 4 + len) else { break };
+            at += 4 + len;
+            let h = blake3::hash(container).to_hex()[..16].to_owned();
+            if !want.iter().any(|w| *w == h) || found.contains_key(&h) {
+                continue;
+            }
+            // The container's printable runs, the first that names a stage.
+            let mut run = String::new();
+            let mut name = None;
+            for &b in container {
+                if (0x20..0x7f).contains(&b) {
+                    run.push(b as char);
+                } else {
+                    let stages = ["CS_", "PS_", "VS_", "MS_", "GS_", "AS_", "HS_", "DS_"];
+                    if run.len() > 8 && stages.iter().any(|s| run.starts_with(s)) {
+                        name = Some(run.clone());
+                        break;
+                    }
+                    run.clear();
+                }
+            }
+            found.insert(h, name);
+        }
+        for h in &want {
+            println!("{h} {}", found.get(h).cloned().flatten().unwrap_or_else(|| "(no name)".into()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod sizes {
+    //! Code size, VGPRs and instruction count of the programs in
+    //! `LARP_LISTING_HASHES`, for choosing what a replacement of one would cost.
+
+    #[test]
+    #[ignore]
+    fn program_sizes() {
+        let corpus = std::env::var("LARP_LISTING_CORPUS").expect("LARP_LISTING_CORPUS");
+        let want: Vec<String> = std::env::var("LARP_LISTING_HASHES")
+            .expect("LARP_LISTING_HASHES")
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let bytes = std::fs::read(&corpus).expect("corpus");
+        assert!(bytes.starts_with(b"VICPSHD1"), "not a created-shaders.bin");
+        let mut at = 8usize;
+        let mut seen = std::collections::BTreeSet::new();
+        while at + 4 <= bytes.len() && seen.len() < want.len() {
+            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            let Some(container) = bytes.get(at + 4..at + 4 + len) else { break };
+            at += 4 + len;
+            let h = blake3::hash(container).to_hex()[..16].to_owned();
+            if !want.iter().any(|w| *w == h) || !seen.insert(h.clone()) {
+                continue;
+            }
+            let Ok(c) = crate::Container::parse(container) else { continue };
+            let Ok(p) = super::translated_program(&c) else { continue };
+            let (blocks, insts) = match crate::ir::build(&p.code, p.wave64, p.vgprs) {
+                Ok(ir) => (
+                    ir.blocks.len(),
+                    ir.blocks.iter().map(|b| b.insts.len()).sum::<usize>(),
+                ),
+                Err(_) => (0, 0),
+            };
+            println!(
+                "{h} code {} bytes vgprs {} blocks {blocks} insts {insts}",
+                p.code.len(),
+                p.vgprs
+            );
+        }
+    }
+}

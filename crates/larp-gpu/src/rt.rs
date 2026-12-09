@@ -1371,6 +1371,11 @@ unsafe impl Sync for Live {}
 /// [`Live`]s made, for the report.
 static TABLES: AtomicU64 = AtomicU64::new(0);
 
+/// The instances of the top-level builds and the geometries of the bottom-level builds
+/// recorded since the last report (`LARP_RT_REPORT`): what the builds' sizes were.
+static BUILT_INSTANCES: AtomicU64 = AtomicU64::new(0);
+static BUILT_GEOMETRIES: AtomicU64 = AtomicU64::new(0);
+
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
 static LIVE: std::sync::RwLock<Option<(u64, Arc<Live>)>> = std::sync::RwLock::new(None);
 
@@ -4018,6 +4023,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 _ => C_BUILDS,
             };
             C[counter].fetch_add(1, Ordering::Relaxed);
+            if job.top {
+                BUILT_INSTANCES.fetch_add(u64::from(job.count), Ordering::Relaxed);
+            } else {
+                BUILT_GEOMETRIES.fetch_add(u64::from(job.count), Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             if job.top {
                 let described = Arc::new(std::mem::take(&mut job.described));
@@ -6229,4 +6239,35 @@ mod live_parts_tests {
         drop(tlas_snapshot);
         assert_eq!(r_shared.tlas_pins.load(Ordering::Acquire), 0);
     }
+}
+
+/// The build mix at info, under `LARP_RT_REPORT`: the report above is a
+/// diagnostics build's, and this is what a release build can say of what the
+/// title asks for and what it costs.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn report_counts(frames: f64) {
+    if std::env::var_os("LARP_RT_REPORT").is_none() {
+        return;
+    }
+    let c: Vec<u64> = C.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
+    let per = |i: usize| c[i] as f64 / frames;
+    let (alive, bytes, tops) = map().as_ref().map_or((0, 0, 0), |m| {
+        (m.len(), m.values().map(|s| s.size).sum::<u64>(), m.values().filter(|s| s.top).count())
+    });
+    let instances = BUILT_INSTANCES.swap(0, Ordering::Relaxed) as f64 / frames;
+    let geometries = BUILT_GEOMETRIES.swap(0, Ordering::Relaxed) as f64 / frames;
+    tracing::info!(
+        "host ray tracing, per frame: bottom-level builds {:.2} of {geometries:.0} geometries, updates \
+         {:.2}, top-level builds {:.2} of {instances:.0} instances (the table of the bottom levels made \
+         again {:.2}), rehydrates {:.2}, copies {:.2}, updates without a structure {:.2}; structures \
+         alive {alive} ({tops} top levels), {:.1} MB",
+        per(C_BUILDS),
+        per(C_UPDATES),
+        per(C_TOPS),
+        TABLES.swap(0, Ordering::Relaxed) as f64 / frames,
+        per(C_REHYDRATES),
+        per(C_COPIES),
+        per(C_UPDATE_WITHOUT),
+        bytes as f64 / (1 << 20) as f64,
+    );
 }

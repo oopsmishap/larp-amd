@@ -14684,6 +14684,8 @@ impl Meter {
             );
             crate::cardzones::report();
             crate::shadow::memory_line();
+            #[cfg(not(feature = "diagnostics"))]
+            crate::rt::report_counts(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
