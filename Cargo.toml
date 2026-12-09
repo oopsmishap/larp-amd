@@ -10,6 +10,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
+fast-bcpack = "0.1.2"
 # Internal crates
 larp-core = { path = "crates/larp-core" }
 larp-pe = { path = "crates/larp-pe" }
