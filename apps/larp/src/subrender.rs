@@ -625,8 +625,8 @@ fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
         // When deferred list translation is active (`LARP_DEFER_LISTS=1|auto`),
         // background workers already offload D3D12 translation off the title's
-        // recording threads. Keeping the native 5 recording threads leaves the
-        // title's async compute queue enabled and cuts command-list count ~37%.
+        // recording threads, so the title keeps its five and the layer writes
+        // ~37% fewer command lists.
         let defer = std::env::var("LARP_DEFER_LISTS")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "auto"));
@@ -645,6 +645,42 @@ fn asked(most: usize) -> Option<usize> {
     }
 }
 
+/// Whether the title's own async compute queue is switched off: its work then
+/// runs on the graphics queue, where the layer orders it. Off with the added
+/// recording threads ([`place`]'s switch); the title keeping its five never
+/// touched that switch, and leaving it on was never the shipped default.
+/// `LARP_ASYNC_COMPUTE=1` leaves it on, for an A/B test.
+fn async_compute_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        let on = std::env::var("LARP_ASYNC_COMPUTE").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        });
+        !on
+    })
+}
+
+/// Switches the title's async compute queue off when it keeps its recording
+/// threads, the patch [`place`] makes with the added ones.
+fn switch_async_compute_off(s: &larp_game::subrender::Subrender, base: usize) {
+    if !async_compute_off() {
+        tracing::info!("recording threads: the title keeps its {BUILT}; async compute on (LARP_ASYNC_COMPUTE)");
+        return;
+    }
+    let mut new = s.async_compute.old.to_vec();
+    let at = new.len() - 1;
+    new[at] = 0;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // the patch compares the bytes it replaces, and no title code runs yet.
+    match unsafe { larp_loader::patch(base + s.async_compute.rva, s.async_compute.old, &new) } {
+        Ok(()) => tracing::info!("recording threads: the title keeps its {BUILT}; async compute off"),
+        Err(e) => tracing::warn!(
+            "recording threads: async compute's switch at title+{:#x} not patched: {e}; it stays on",
+            s.async_compute.rva
+        ),
+    }
+}
+
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
@@ -656,7 +692,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        switch_async_compute_off(s, base);
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -691,7 +730,8 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
     match place(s, base, tls, threads) {
         Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {}",
+            if async_compute_off() { "off" } else { "on (LARP_ASYNC_COMPUTE)" }
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
@@ -801,7 +841,9 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    if async_compute_off() {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }
