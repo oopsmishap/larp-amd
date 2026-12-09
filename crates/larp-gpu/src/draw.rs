@@ -2258,6 +2258,26 @@ impl Sent {
         } else {
             value
         };
+        // A root view names a resource the layer made, and every one of them lies at or
+        // above the lowest range the layer holds. One below that is in no range at all:
+        // the removals faulted at such addresses (0x1e72a0000, 0x14cc69000, 0x1af11a000),
+        // so say which argument carried it.
+        if !table && value != 0 && value < crate::hostmem::lowest() {
+            static BELOW: AtomicU64 = AtomicU64::new(0);
+            let n = BELOW.fetch_add(1, Ordering::Relaxed);
+            if n < 8 || n % 1024 == 0 {
+                let what = match kind {
+                    Arg::Cbv => "constant buffer",
+                    Arg::Uav => "unordered access view",
+                    _ => "shader resource view",
+                };
+                tracing::warn!(
+                    "root {what} {param} at {value:#x} is below every allocation the layer holds ({n} so \
+                     far); the lowest starts at {:#x}",
+                    crate::hostmem::lowest()
+                );
+            }
+        }
         let l = &list.list;
         // SAFETY: the caller's.
         unsafe {

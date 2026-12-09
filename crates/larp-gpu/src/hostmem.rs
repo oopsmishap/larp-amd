@@ -222,6 +222,15 @@ static FREED: std::sync::Mutex<Vec<(u64, u64, &'static str)>> = std::sync::Mutex
 /// How many given-back ranges [`near_owned`] keeps.
 const FREED_MOST: usize = 65_536;
 
+/// The lowest address any range the layer holds starts at: a resource address below
+/// it is in no range of the layer's at all.
+static LOWEST: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The lowest address any range the layer holds starts at ([`LOWEST`]).
+pub(crate) fn lowest() -> u64 {
+    LOWEST.load(Ordering::Relaxed)
+}
+
 /// `bytes` at `gpu` of `pool` went back to the host.
 pub(crate) fn gave_back(gpu: u64, bytes: u64, pool: Pool) {
     if gpu == 0 || bytes == 0 {
@@ -231,6 +240,7 @@ pub(crate) fn gave_back(gpu: u64, bytes: u64, pool: Pool) {
     if freed.len() >= FREED_MOST {
         freed.remove(0);
     }
+    LOWEST.fetch_min(gpu, Ordering::Relaxed);
     freed.push((gpu, bytes, pool.name()));
 }
 
@@ -245,6 +255,7 @@ pub(crate) fn owned_range(gpu: u64, bytes: u64, pool: Pool) {
     }
     // The host may hand the same memory out again: what it gave back there is not
     // given back any more.
+    LOWEST.fetch_min(gpu, Ordering::Relaxed);
     let mut freed = FREED.lock().unwrap_or_else(|e| e.into_inner());
     freed.retain(|&(start, len, _)| start + len <= gpu || start >= gpu + bytes);
 }
