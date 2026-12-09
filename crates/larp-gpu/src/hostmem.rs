@@ -215,6 +215,25 @@ static OWNED: std::sync::Mutex<Vec<(u64, u64, &'static str)>> = std::sync::Mutex
 /// How many of the layer's allocations [`near_owned`] can place an address in.
 const OWNED_MOST: usize = 262_144;
 
+/// The GPU ranges the layer gave back, for device-removed reports: an address inside
+/// one was the layer's, and something read it after it went.
+static FREED: std::sync::Mutex<Vec<(u64, u64, &'static str)>> = std::sync::Mutex::new(Vec::new());
+
+/// How many given-back ranges [`near_owned`] keeps.
+const FREED_MOST: usize = 65_536;
+
+/// `bytes` at `gpu` of `pool` went back to the host.
+pub(crate) fn gave_back(gpu: u64, bytes: u64, pool: Pool) {
+    if gpu == 0 || bytes == 0 {
+        return;
+    }
+    let mut freed = FREED.lock().unwrap_or_else(|e| e.into_inner());
+    if freed.len() >= FREED_MOST {
+        freed.remove(0);
+    }
+    freed.push((gpu, bytes, pool.name()));
+}
+
 /// Counts the range at `gpu` of `bytes` into the pool `pool` among the layer's own.
 pub(crate) fn owned_range(gpu: u64, bytes: u64, pool: Pool) {
     if gpu == 0 || bytes == 0 {
@@ -224,12 +243,27 @@ pub(crate) fn owned_range(gpu: u64, bytes: u64, pool: Pool) {
     if owned.len() < OWNED_MOST {
         owned.push((gpu, bytes, pool.name()));
     }
+    // The host may hand the same memory out again: what it gave back there is not
+    // given back any more.
+    let mut freed = FREED.lock().unwrap_or_else(|e| e.into_inner());
+    freed.retain(|&(start, len, _)| start + len <= gpu || start >= gpu + bytes);
 }
 
 /// For device-removed reports: where host GPU address `va` lies against the layer's
 /// own allocations (the last [`OWNED_MOST`] made).
 pub(crate) fn near_owned(va: u64) -> String {
     let owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let freed = FREED.lock().unwrap_or_else(|e| e.into_inner());
+        for &(start, bytes, name) in freed.iter() {
+            if va >= start && va < start + bytes {
+                return format!(
+                    "; inside the layer's {name}, given back ({:#x} into {bytes:#x} bytes)",
+                    va - start
+                );
+            }
+        }
+    }
     let mut below: Option<(u64, &'static str)> = None;
     let mut above: Option<(u64, &'static str)> = None;
     for &(start, bytes, name) in owned.iter() {
@@ -284,7 +318,9 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
     if place == Place::Card {
         crate::vramtrace::counted(bytes);
     }
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    // SAFETY: a plain query of a live object (a texture has no address of its own).
+    let gpu = object.cast::<ID3D12Resource>().map_or(0, |r| unsafe { r.GetGPUVirtualAddress() });
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, gpu }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -311,6 +347,9 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    /// The address of the buffer this counts, 0 for a texture or a heap: a range
+    /// [`near_owned`] places a device removal's fault in, live or given back.
+    gpu: u64,
 }
 
 #[repr(C)]
@@ -354,6 +393,7 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            gave_back(tag.gpu, tag.bytes, tag.pool);
         }
         left
     }

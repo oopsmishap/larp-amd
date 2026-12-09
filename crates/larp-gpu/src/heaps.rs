@@ -504,6 +504,8 @@ struct Piece {
     heap: usize,
     at: u64,
     len: u64,
+    /// The buffer's address, for a device removal's report ([`crate::hostmem::near_owned`]).
+    gpu: u64,
 }
 
 #[repr(C)]
@@ -547,6 +549,7 @@ impl Piece {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
+            crate::hostmem::gave_back(piece.gpu, piece.len, piece.pool);
             give(piece.kind as usize, piece.heap, piece.at, piece.len);
         }
         left
@@ -617,6 +620,8 @@ fn place_in(
         });
         return None;
     };
+    // SAFETY: a plain query of a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let piece = Box::into_raw(Box::new(Piece {
         methods: &METHODS,
         refs: AtomicU32::new(1),
@@ -625,6 +630,7 @@ fn place_in(
         heap: number,
         at,
         len,
+        gpu,
     }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
@@ -640,8 +646,7 @@ fn place_in(
     }
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);
-    // SAFETY: a plain query of a live buffer.
-    crate::hostmem::owned_range(unsafe { buffer.GetGPUVirtualAddress() }, len, pool);
+    crate::hostmem::owned_range(gpu, len, pool);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
     Some(buffer)
 }
