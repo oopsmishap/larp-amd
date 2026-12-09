@@ -14038,6 +14038,7 @@ impl Meter {
         {
             self.copy_stats_frames += 1;
         }
+        crate::list::thin_frame(now);
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
