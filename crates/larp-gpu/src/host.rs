@@ -4892,13 +4892,17 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// the submitting thread stopped for it (`LATE_MOST` settles: 0.11 a frame on
 /// average, up to 0.8, and "submissions sent ahead" waited 2.2 ms in one
 /// second). At 512 the ceiling is above what a frame holds and the stop only
-/// happens when the CPU runs a whole frame ahead of the card. The slots it can
-/// hold: [`crate::descriptor::host`]'s `SINGLES` is 131,072 and a list takes
-/// 29, so 512 lists hold 14,848 of them; `STAGED` is 262,144.
+/// happens when the CPU runs a whole frame ahead of the card.
+///
+/// 1024 with the swap chain's maximum frame latency at two ([`frame_latency`]):
+/// the CPU then runs a frame ahead on purpose, so two frames' lists (some 460
+/// to 530) are in the air, and 512 would stop it every frame again.
+/// [`crate::descriptor::host`]'s `SINGLES` is 131,072 and a list takes 29, so
+/// 1024 lists hold 29,696 of them; `STAGED` is 262,144.
 fn late_most() -> usize {
     static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("LARP_LATE_MOST").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n >= 64).unwrap_or(512)
+        std::env::var("LARP_LATE_MOST").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n >= 64).unwrap_or(1024)
     })
 }
 
@@ -14186,6 +14190,33 @@ fn buffers() -> u32 {
     })
 }
 
+/// The swap chain's maximum frame latency: how many frames the CPU may have
+/// recorded and presented ahead of the card. DXGI's own is one in this
+/// configuration, which serialises the title's thread against the card: in a
+/// profile run the title's frame was 3.28 ms of `ExecuteCommandLists` and
+/// 20.08 ms blocked inside `Present` (one call, up to 30.88), the card's own
+/// work 17.72 ms, and the card stood idle 2.68 ms a frame between
+/// submissions ("between lists") while the next frame was recorded. Two lets
+/// the CPU record the next frame while the card runs this one.
+///
+/// `LARP_FRAME_LATENCY` sets it (1 to 3, 0 leaves DXGI's own). It is a
+/// trade against input lag: every frame held ahead of the card is one more
+/// frame between the title's input and the screen.
+fn frame_latency() -> u32 {
+    static LATENCY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LATENCY.get_or_init(|| {
+        let asked = std::env::var("LARP_FRAME_LATENCY").ok();
+        match asked.as_deref().map(str::trim).map(str::parse::<u32>) {
+            None => 2,
+            Some(Ok(n)) if n <= 3 => n,
+            Some(_) => {
+                tracing::warn!("swap chain: LARP_FRAME_LATENCY={} is not 0 to 3; 2 is set", asked.unwrap_or_default());
+                2
+            }
+        }
+    })
+}
+
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
@@ -16388,6 +16419,25 @@ impl Host {
                 }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
+            let was = swap_chain.GetMaximumFrameLatency().ok();
+            let known = was.is_some();
+            let was = was.unwrap_or(0);
+            let asked = frame_latency();
+            // Never lower what DXGI chose: only a latency under two leaves
+            // the title's thread serialised against the card.
+            let latency = match asked {
+                0 => None,
+                n if !known => Some(n),
+                n if n > was => Some(n),
+                _ => None,
+            };
+            let latency = latency.and_then(|n| match swap_chain.SetMaximumFrameLatency(n) {
+                Ok(()) => Some(n),
+                Err(e) => {
+                    tracing::warn!(error = %e, latency = n, "swap chain: the maximum frame latency was not set");
+                    None
+                }
+            });
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -16432,6 +16482,8 @@ impl Host {
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
                 buffers = buffers(),
+                latency_was = if known { Some(was) } else { None },
+                latency = ?latency,
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
