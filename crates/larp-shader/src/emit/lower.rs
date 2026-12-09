@@ -559,8 +559,10 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
-    writes_uavs: bool,
+    /// Per-`s_barrier` `(block, inst_idx)` sites that genuinely require a UAV
+    /// device memory fence (bit 2) because a UAV/global write can reach the
+    /// barrier and a non-LDS memory access is reachable after it.
+    uav_barriers: HashSet<(usize, usize)>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -2368,6 +2370,126 @@ pub fn bvh_fences_enabled() -> bool {
     }
 }
 
+/// Whether `inst` writes UAV or global/flat device memory (excluding LDS/TGSM).
+#[inline]
+fn is_uav_write(inst: &Inst) -> bool {
+    matches!(inst.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
+        && (inst.name().contains("store") || inst.name().contains("atomic"))
+}
+
+/// Whether `inst` accesses device memory (buffer, image, flat/global, or scalar
+/// memory — conservatively anything that could observe a prior UAV write).
+#[inline]
+fn is_device_mem_access(inst: &Inst) -> bool {
+    matches!(
+        inst.fields,
+        Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Smem { .. }
+    )
+}
+
+/// Returns the set of `(block, inst_idx)` `s_barrier` sites that genuinely need
+/// a UAV device memory fence (bit 2 in `dx.op.barrier`).
+///
+/// A barrier at `(b, i)` requires `UAV_FENCE` only when BOTH:
+/// 1. A UAV/global write or atomic can reach `(b, i)` along the CFG (earlier in
+///    `b`, or from any reachable predecessor block);
+/// 2. A device memory access (or an `Exit::Indirect` handover) is reachable
+///    from `(b, i)` along the CFG (later in `b`, or from any reachable successor).
+///
+/// Shaders that use `s_barrier` for LDS-only work/reductions and only store
+/// their output UAV after the final barrier omit bit 2 (`1 | 8` TGSM-only),
+/// avoiding unnecessary GPU L0/L1 cache flushes on every barrier.
+fn uav_fenced_barriers(blocks: &[crate::ir::Block]) -> HashSet<(usize, usize)> {
+    let n = blocks.len();
+    let mut has_barrier = false;
+    let mut has_any_write = false;
+    let mut block_writes = vec![false; n];
+    let mut block_touches = vec![false; n];
+    for (b, blk) in blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            if matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier" {
+                has_barrier = true;
+            }
+            if is_uav_write(inst) {
+                block_writes[b] = true;
+                block_touches[b] = true;
+                has_any_write = true;
+            } else if is_device_mem_access(inst) {
+                block_touches[b] = true;
+            }
+        }
+    }
+    if !has_barrier || !has_any_write {
+        return HashSet::new();
+    }
+    // Forward fixpoint: can a UAV write reach entry of block `b`?
+    let mut write_in = vec![false; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (b, blk) in blocks.iter().enumerate() {
+            let out = write_in[b] || block_writes[b];
+            if !out {
+                continue;
+            }
+            for s in blk.exit.successors() {
+                if s < n && !write_in[s] {
+                    write_in[s] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    // Backward fixpoint: can a device memory access (or Indirect exit) be
+    // reached after exit of block `b`?
+    let mut touch_out: Vec<bool> = blocks
+        .iter()
+        .map(|blk| matches!(blk.exit, crate::ir::Exit::Indirect))
+        .collect();
+    changed = true;
+    while changed {
+        changed = false;
+        for (b, blk) in blocks.iter().enumerate() {
+            if touch_out[b] {
+                continue;
+            }
+            for s in blk.exit.successors() {
+                if s < n && (block_touches[s] || touch_out[s]) {
+                    touch_out[b] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    let mut needed = HashSet::new();
+    for (b, blk) in blocks.iter().enumerate() {
+        if !blk.insts.iter().any(|i| matches!(i.fields, Fields::Sopp { .. }) && i.name() == "s_barrier") {
+            continue;
+        }
+        let len = blk.insts.len();
+        let mut touch_after = vec![false; len];
+        let mut seen_touch = touch_out[b];
+        for i in (0..len).rev() {
+            touch_after[i] = seen_touch;
+            if is_device_mem_access(&blk.insts[i]) {
+                seen_touch = true;
+            }
+        }
+        let mut seen_write = write_in[b];
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier" {
+                if seen_write && touch_after[i] {
+                    needed.insert((b, i));
+                }
+            } else if is_uav_write(inst) {
+                seen_write = true;
+            }
+        }
+    }
+    needed
+}
+
 fn operand_has_reg(op: Operand, r: Reg) -> bool {
     match (op, r) {
         (Operand::Vector { reg, dwords }, Reg::V(v)) => {
@@ -3142,10 +3264,7 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
+        let uav_barriers = uav_fenced_barriers(&p.blocks);
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -3508,7 +3627,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs,
+            uav_barriers,
             src0: None,
             console_lanes,
             split_lds,
@@ -8213,7 +8332,7 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                let mode = if self.uav_barriers.contains(&(b, i)) { 1 | 2 | 8 } else { 1 | 8 };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
