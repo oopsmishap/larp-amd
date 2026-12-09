@@ -378,11 +378,75 @@ fn drain_held(all: bool) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, mut order, mut after) => {
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
                         let _released = crate::heapfeed::Released::part();
+                        // Coalesce consecutive `Held::Run` parts whose intervening
+                        // `Wait`/`Value` gates are already met (never across `Signal`),
+                        // turning multiple `ExecuteCommandLists` + `Signal` rounds into one.
+                        if crate::perf_flags::opt_coalesce_held_runs() {
+                            loop {
+                                let mut scan = 0usize;
+                                let mut extra_after = [0u64; 2];
+                                let mut can_merge = false;
+                                while scan < held.len() {
+                                    match &held[scan] {
+                                        &Held::Wait(fence, value) => {
+                                            if !all && crate::fence::value(fence as This) < value {
+                                                break;
+                                            }
+                                            scan += 1;
+                                        }
+                                        Held::Value(wait) => match value_met(*wait) {
+                                            None if !all => break,
+                                            Some(met_after) => {
+                                                for (b, a) in extra_after.iter_mut().zip(met_after) {
+                                                    *b = (*b).max(a);
+                                                }
+                                                scan += 1;
+                                            }
+                                            None => {
+                                                scan += 1;
+                                            }
+                                        },
+                                        Held::Run(..) => {
+                                            can_merge = true;
+                                            break;
+                                        }
+                                        Held::Signal(..) => break,
+                                    }
+                                }
+                                if !can_merge {
+                                    break;
+                                }
+                                // Drain the already-met waits before the next `Held::Run`.
+                                for _ in 0..scan {
+                                    let item = held.remove(0);
+                                    if all && let Held::Value(wait) = item && value_met(wait).is_none() {
+                                        static SEEN: AtomicU64 = AtomicU64::new(0);
+                                        if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                                            tracing::warn!(
+                                                queue = format_args!("{q:#x}"),
+                                                ?wait,
+                                                "queues: a wait for a memory value was not met at a present; the queue runs on"
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Held::Run(next_lists, next_order, next_after) = held.remove(0) {
+                                    let base = lists.len();
+                                    lists.extend(next_lists);
+                                    order.extend(next_order.into_iter().map(|i| base + i));
+                                    for ((a, b), c) in after.iter_mut().zip(next_after).zip(extra_after) {
+                                        *a = (*a).max(b).max(c);
+                                    }
+                                    #[cfg(feature = "diagnostics")]
+                                    crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+                                }
+                            }
+                        }
                         #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {
                             format!(
@@ -390,20 +454,6 @@ fn drain_held(all: bool) {
                                 order.len()
                             )
                         });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
-                        }
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {

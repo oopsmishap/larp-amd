@@ -130,6 +130,19 @@ pub(crate) fn opt_direct_upload() -> bool {
     )
 }
 
+/// Coalesce consecutive `Held::Run` parts in `queue::drain_held` when the
+/// waits between them are already met, collapsing multiple `ExecuteCommandLists`
+/// + `Signal` + submission-prep rounds into one (`LARP_OPT_COALESCE_RUNS=0` disables).
+#[inline]
+pub(crate) fn opt_coalesce_held_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_COALESCE_RUNS",
+        "coalesce consecutive held queue runs across already-met waits",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
