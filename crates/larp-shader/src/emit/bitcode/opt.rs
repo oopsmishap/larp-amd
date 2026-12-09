@@ -66,8 +66,12 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Backward intra-block elision of dead-when-false masked selects.
+/// Currently gated to Wave32 hosts in `shader::Shader::finish` until AMD RDNA
+/// Wave64 runtime validation is added.
+pub const MASKED_SELECT: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | MASKED_SELECT;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -89,6 +93,23 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+}
+
+/// Per-instruction budget multiplier for intra-block backward walks in
+/// [`Module::elide_masked_selects`]. Ties total work within any basic block
+/// linearly to `blk.body.len()` so pathological interleaved predicate chains
+/// (`c0..c(N-1), c0..c(N-1)`) cannot cause `O(N^2)` work.
+const ELIDE_SELECT_WALK_BUDGET_PER_INST: usize = 32;
+/// Minimum per-block walk budget so small blocks with a handful of selects are
+/// never throttled.
+const ELIDE_SELECT_MIN_BLOCK_BUDGET: usize = 64;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ElideSelectStats {
+    changed: bool,
+    walk_steps: usize,
+    resolve_steps: usize,
+    budget_exhausted_blocks: usize,
 }
 
 /// What makes two instructions without an effect the same value.
@@ -277,10 +298,10 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
+        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | MASKED_SELECT | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | MASKED_SELECT) != 0 {
             let effects = effects.as_deref().expect("effects computed");
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -288,6 +309,9 @@ impl Module {
             let rounds = if crate::emit::opt_v2_bit(crate::emit::OPT_V2_OPT_SIMPLIFY) { 8 } else { 4 };
             for _ in 0..rounds {
                 let mut changed = self.merge(passes, effects);
+                if passes & MASKED_SELECT != 0 {
+                    changed |= self.elide_masked_selects();
+                }
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     let pruned = self.prune();
@@ -331,6 +355,532 @@ impl Module {
             self.drop_unused_functions();
             self.drop_unused_tables();
         }
+    }
+
+    /// Whether instruction `id` is a strictly pure, total, per-lane scalar op
+    /// whose inactive-lane inputs can never trap, read/write memory, or leak
+    /// across lanes/quads. Explicitly excludes quad derivatives (`83..=86`),
+    /// wave/quad intrinsics, memory/texture/handle/barrier/atomic/discard ops,
+    /// `Phi`, `Extract`, integer division/remainder, float-to-int casts, and
+    /// non-constant or out-of-range shifts.
+    fn is_pure_lane_scalar_op(&self, id: u32) -> bool {
+        let inst = &self.insts[id as usize];
+        let is_fp = matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Double);
+        match &inst.op {
+            Op::Bin(op, _, b) => match op {
+                Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor => true,
+                Bin::UDiv | Bin::SDiv => is_fp,
+                Bin::URem => false,
+                Bin::Shl | Bin::LShr | Bin::AShr => self
+                    .int_bits(inst.ty)
+                    .is_some_and(|w| self.int_k(*b).is_some_and(|(_, k)| k < u64::from(w))),
+            },
+            Op::Cast(
+                Cast::Bitcast
+                | Cast::Trunc
+                | Cast::ZExt
+                | Cast::SExt
+                | Cast::UiToFp
+                | Cast::SiToFp,
+                _,
+            ) => true,
+            Op::Cmp(..) | Op::Select(..) => true,
+            Op::Call(f, args) => {
+                let Some((_, code)) = args.first().and_then(|&a| self.int_k(a)) else {
+                    return false;
+                };
+                match self.funcs[*f as usize].name.as_str() {
+                    // Pure per-lane scalar unary float ops ONLY (FAbs=6 .. Round_z=29);
+                    // strictly excludes DerivCoarse/Fine (83..=86). Enforce exact arity
+                    // so every queued pure op visits at most 4 operands.
+                    "dx.op.unary.f32" | "dx.op.unary.f16" => {
+                        args.len() == 2 && (6..=29).contains(&code)
+                    }
+                    "dx.op.unaryBits.i32" => args.len() == 2 && (30..=34).contains(&code),
+                    "dx.op.binary.f32" | "dx.op.binary.f16" | "dx.op.binary.i32" => {
+                        args.len() == 3 && (35..=40).contains(&code)
+                    }
+                    "dx.op.tertiary.f32" | "dx.op.tertiary.f16" | "dx.op.tertiary.i32" => {
+                        args.len() == 4 && (46..=53).contains(&code)
+                    }
+                    "dx.op.legacyF32ToF16" | "dx.op.legacyF16ToF32" => {
+                        args.len() == 2 && matches!(code, 130 | 131)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Bit-exact intra-block backward elimination of predicated `select(c, t, f)`
+    /// temporaries whose every reachable consumer lives in the same basic block
+    /// and ignores the value whenever `c == false`.
+    ///
+    /// Confining propagation strictly to intra-block uses guarantees
+    /// `delta cross-block live-in <= 0` (replacing `s = select(c, t, f)` with `t`
+    /// inside `s`'s own block never adds any value to any block's `live-in` set,
+    /// while killing dead `f` live ranges and collapsing chained predicated
+    /// arithmetic directly).
+    fn elide_masked_selects(&mut self) -> bool {
+        self.elide_masked_selects_inner().changed
+    }
+
+    fn elide_masked_selects_inner(&mut self) -> ElideSelectStats {
+        let mut stats = ElideSelectStats::default();
+        if self.blocks.is_empty() || self.insts.is_empty() {
+            return stats;
+        }
+        let reached = self.reached();
+        let has_select = self.blocks.iter().enumerate().any(|(b, blk)| {
+            reached[b]
+                && blk
+                    .body
+                    .iter()
+                    .any(|&id| matches!(self.insts[id as usize].op, Op::Select(V::Inst(_), _, _)))
+        });
+        if !has_select {
+            return stats;
+        }
+
+        let n = self.insts.len();
+        let mut total_uses = vec![0u32; n];
+        let mut def_block = vec![usize::MAX; n];
+        let mut pos_in_block = vec![u32::MAX; n];
+        let mut is_pure = vec![false; n];
+        // Flat instruction-indexed adjacency list for `i1` `and` predicate
+        // children (`(child_id, next_edge)`), avoiding hash-map collision paths.
+        let mut child_head = vec![EMPTY_SLOT; n];
+        let mut child_tail = vec![EMPTY_SLOT; n];
+        let mut child_edges: Vec<(u32, u32)> = Vec::new();
+        let mut has_select_in_block = vec![false; self.blocks.len()];
+
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &p in &blk.phis {
+                def_block[p as usize] = b;
+            }
+            for (pos, &id) in blk.body.iter().enumerate() {
+                def_block[id as usize] = b;
+                pos_in_block[id as usize] = pos as u32;
+                is_pure[id as usize] = self.is_pure_lane_scalar_op(id);
+            }
+        }
+
+        let mut push_child = |parent: u32, child: u32| {
+            let e = child_edges.len() as u32;
+            child_edges.push((child, EMPTY_SLOT));
+            let p = parent as usize;
+            if child_head[p] == EMPTY_SLOT {
+                child_head[p] = e;
+            } else {
+                child_edges[child_tail[p] as usize].1 = e;
+            }
+            child_tail[p] = e;
+        };
+
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            let mut bump = |v: V| {
+                if let V::Inst(id) = v {
+                    total_uses[id as usize] = total_uses[id as usize].saturating_add(1);
+                }
+            };
+            for &p in &blk.phis {
+                for_each_operand(&self.insts[p as usize].op, &mut bump);
+            }
+            for &id in &blk.body {
+                let idx = id as usize;
+                for_each_operand(&self.insts[idx].op, &mut bump);
+                match self.insts[idx].op {
+                    Op::Select(V::Inst(_), _, _) => {
+                        has_select_in_block[b] = true;
+                    }
+                    Op::Bin(Bin::And, a, b_op) if self.int_bits(self.insts[idx].ty) == Some(1) => {
+                        if let V::Inst(ai) = a {
+                            push_child(ai, id);
+                        }
+                        if let V::Inst(bi) = b_op
+                            && V::Inst(bi) != a
+                        {
+                            push_child(bi, id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(Term::CondBr(c, ..)) = blk.term {
+                bump(c);
+            }
+        }
+
+        // Flat instruction-indexed per-block select grouping reused across blocks
+        // via `blk_stamp` (strictly O(|block|) per block, zero hashing).
+        let mut sel_gen = vec![0u32; n];
+        let mut sel_head = vec![EMPTY_SLOT; n];
+        let mut sel_tail = vec![EMPTY_SLOT; n];
+        let mut sel_count = vec![0u32; n];
+        let mut blk_stamp = 0u32;
+        let mut blk_sel_nodes: Vec<(u32, u32)> = Vec::new();
+        let mut blk_cond_order: Vec<u32> = Vec::new();
+
+        let mut in_valid = vec![0u32; n];
+        let mut rem_gen = vec![0u32; n];
+        let mut rem_val = vec![0u32; n];
+        let mut masked_gen = vec![0u32; n];
+        let mut stamp = 0u32;
+        let mut valid_cs: Vec<u32> = Vec::new();
+        let mut bfs: Vec<(u32, u8)> = Vec::new();
+        let mut queue: Vec<usize> = Vec::new();
+        let mut replacements: Vec<Option<V>> = vec![None; n];
+        let mut replaced_ids: Vec<u32> = Vec::new();
+
+        for (blk_id, blk) in self.blocks.iter().enumerate() {
+            if !reached[blk_id] || !has_select_in_block[blk_id] {
+                continue;
+            }
+            blk_stamp = blk_stamp.wrapping_add(1);
+            if blk_stamp == 0 {
+                sel_gen.fill(0);
+                blk_stamp = 1;
+            }
+            blk_sel_nodes.clear();
+            blk_cond_order.clear();
+
+            for &id in &blk.body {
+                if let Op::Select(V::Inst(c), _, _) = self.insts[id as usize].op {
+                    let ci = c as usize;
+                    let node = blk_sel_nodes.len() as u32;
+                    blk_sel_nodes.push((id, EMPTY_SLOT));
+                    if sel_gen[ci] != blk_stamp {
+                        sel_gen[ci] = blk_stamp;
+                        sel_head[ci] = node;
+                        sel_tail[ci] = node;
+                        sel_count[ci] = 1;
+                        blk_cond_order.push(c);
+                    } else {
+                        blk_sel_nodes[sel_tail[ci] as usize].1 = node;
+                        sel_tail[ci] = node;
+                        sel_count[ci] = sel_count[ci].saturating_add(1);
+                    }
+                }
+            }
+
+            let mut budget = blk
+                .body
+                .len()
+                .saturating_mul(ELIDE_SELECT_WALK_BUDGET_PER_INST)
+                .max(ELIDE_SELECT_MIN_BLOCK_BUDGET);
+            let mut consume = || -> bool {
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                stats.walk_steps += 1;
+                true
+            };
+
+            for &c in &blk_cond_order {
+                let ci = c as usize;
+                let has_children = child_head[ci] != EMPTY_SLOT;
+                if sel_count[ci] < 2 && !has_children {
+                    continue;
+                }
+                stamp = stamp.wrapping_add(1);
+                if stamp == 0 {
+                    in_valid.fill(0);
+                    rem_gen.fill(0);
+                    masked_gen.fill(0);
+                    stamp = 1;
+                }
+                valid_cs.clear();
+                bfs.clear();
+                bfs.push((c, 0));
+                in_valid[ci] = stamp;
+                valid_cs.push(c);
+                let mut head = 0usize;
+                let mut exhausted = false;
+                while head < bfs.len() && valid_cs.len() < 64 {
+                    let (cur, depth) = bfs[head];
+                    head += 1;
+                    if !consume() {
+                        exhausted = true;
+                        break;
+                    }
+                    if depth >= 4 {
+                        continue;
+                    }
+                    let mut edge = child_head[cur as usize];
+                    while edge != EMPTY_SLOT {
+                        if valid_cs.len() >= 64 {
+                            break;
+                        }
+                        if !consume() {
+                            exhausted = true;
+                            break;
+                        }
+                        let (k, next_edge) = child_edges[edge as usize];
+                        if in_valid[k as usize] != stamp {
+                            in_valid[k as usize] = stamp;
+                            valid_cs.push(k);
+                            bfs.push((k, depth + 1));
+                        }
+                        edge = next_edge;
+                    }
+                    if exhausted {
+                        break;
+                    }
+                }
+                if exhausted {
+                    stats.budget_exhausted_blocks += 1;
+                    break;
+                }
+
+                queue.clear();
+                // Select lists are built in block-body order, so `first_sid` is
+                // the earliest instruction in `blk_id` that can be rewritten for
+                // `c`. Since non-phi operands in a basic block strictly precede
+                // their users, walking before `min_pos` can never reach any
+                // target select of `c`.
+                let first_sid = blk_sel_nodes[sel_head[ci] as usize].0;
+                let min_pos = pos_in_block[first_sid as usize];
+                // Strict intra-block guard: only decrement uses of pure
+                // instructions defined in `blk_id` at or after `min_pos`. Any
+                // cross-block use is never decremented, so instructions with
+                // cross-block uses (or defined outside `blk_id`) can never reach
+                // `rem == 0` -> guarantees delta cross-block live-in <= 0.
+                let dec_use = |op_id: usize,
+                               def_block: &[usize],
+                               pos_in_block: &[u32],
+                               blk_id: usize,
+                               min_pos: u32,
+                               is_pure: &[bool],
+                               total_uses: &[u32],
+                               rem_gen: &mut [u32],
+                               rem_val: &mut [u32],
+                               masked_gen: &mut [u32],
+                               queue: &mut Vec<usize>,
+                               stamp: u32| {
+                    let op_pos = pos_in_block[op_id];
+                    if def_block[op_id] != blk_id
+                        || op_pos < min_pos
+                        || !is_pure[op_id]
+                        || total_uses[op_id] == 0
+                    {
+                        return;
+                    }
+                    if rem_gen[op_id] != stamp {
+                        rem_gen[op_id] = stamp;
+                        rem_val[op_id] = total_uses[op_id];
+                    }
+                    if rem_val[op_id] > 0 {
+                        rem_val[op_id] -= 1;
+                        if rem_val[op_id] == 0 && masked_gen[op_id] != stamp {
+                            masked_gen[op_id] = stamp;
+                            if op_pos > min_pos {
+                                queue.push(op_id);
+                            }
+                        }
+                    }
+                };
+
+                // Seed direct `Select(uc, t, _)` mask sinks within `blk_id`
+                // (each edge visited once). Only `Select` is a poison barrier in
+                // LLVM IR (`select(false, poison, f) == f`), so `and i1 c, x` is
+                // intentionally NOT treated as a mask sink.
+                'seed: for &uc in &valid_cs {
+                    let uci = uc as usize;
+                    if sel_gen[uci] != blk_stamp {
+                        continue;
+                    }
+                    let mut node = sel_head[uci];
+                    while node != EMPTY_SLOT {
+                        if !consume() {
+                            exhausted = true;
+                            break 'seed;
+                        }
+                        let (sid, next_node) = blk_sel_nodes[node as usize];
+                        if let Op::Select(_, V::Inst(t_id), _) = self.insts[sid as usize].op {
+                            dec_use(
+                                t_id as usize,
+                                &def_block,
+                                &pos_in_block,
+                                blk_id,
+                                min_pos,
+                                &is_pure,
+                                &total_uses,
+                                &mut rem_gen,
+                                &mut rem_val,
+                                &mut masked_gen,
+                                &mut queue,
+                                stamp,
+                            );
+                        }
+                        node = next_node;
+                    }
+                }
+                if exhausted {
+                    stats.budget_exhausted_blocks += 1;
+                    break;
+                }
+
+                // Propagate backward through strictly pure intra-block per-lane
+                // scalar ops (each queued op has <= 4 operands).
+                while let Some(u) = queue.pop() {
+                    if !consume() {
+                        exhausted = true;
+                        break;
+                    }
+                    match &self.insts[u].op {
+                        Op::Select(uc, _, uf)
+                            if matches!(*uc, V::Inst(k) if in_valid[k as usize] == stamp) =>
+                        {
+                            if let V::Inst(k) = *uc {
+                                dec_use(
+                                    k as usize,
+                                    &def_block,
+                                    &pos_in_block,
+                                    blk_id,
+                                    min_pos,
+                                    &is_pure,
+                                    &total_uses,
+                                    &mut rem_gen,
+                                    &mut rem_val,
+                                    &mut masked_gen,
+                                    &mut queue,
+                                    stamp,
+                                );
+                            }
+                            if let V::Inst(fi) = *uf {
+                                dec_use(
+                                    fi as usize,
+                                    &def_block,
+                                    &pos_in_block,
+                                    blk_id,
+                                    min_pos,
+                                    &is_pure,
+                                    &total_uses,
+                                    &mut rem_gen,
+                                    &mut rem_val,
+                                    &mut masked_gen,
+                                    &mut queue,
+                                    stamp,
+                                );
+                            }
+                        }
+                        op => {
+                            for_each_operand(op, |v| {
+                                if let V::Inst(op_id) = v {
+                                    dec_use(
+                                        op_id as usize,
+                                        &def_block,
+                                        &pos_in_block,
+                                        blk_id,
+                                        min_pos,
+                                        &is_pure,
+                                        &total_uses,
+                                        &mut rem_gen,
+                                        &mut rem_val,
+                                        &mut masked_gen,
+                                        &mut queue,
+                                        stamp,
+                                    );
+                                }
+                            });
+                        }
+                    }
+                }
+                if exhausted {
+                    // Keep original operands for this predicate and the rest of the block.
+                    stats.budget_exhausted_blocks += 1;
+                    break;
+                }
+
+                // Commit replacements ONLY for `c`'s own selects (`sel_head[ci]`),
+                // never for stronger descendant predicates in `valid_cs`.
+                // `masked_gen[sid] == stamp` proves `sid` is unobservable when
+                // `c == false`; since `sid` itself tests `c`, replacing `sid`
+                // with its true arm is exact for both `c == true` and `c == false`.
+                let mut node = sel_head[ci];
+                while node != EMPTY_SLOT {
+                    let (sid, next_node) = blk_sel_nodes[node as usize];
+                    if masked_gen[sid as usize] == stamp
+                        && let Op::Select(_, t, _) = self.insts[sid as usize].op
+                        && replacements[sid as usize].is_none()
+                    {
+                        replacements[sid as usize] = Some(t);
+                        replaced_ids.push(sid);
+                    }
+                    node = next_node;
+                }
+            }
+        }
+
+        if replaced_ids.is_empty() {
+            return stats;
+        }
+        // Resolve each replacement chain once with path compression so every
+        // operand rewrite below is a single O(1) array lookup (eliminates O(N^2)
+        // prefix walks on chained replacements, including dead instructions).
+        let mut resolved: Vec<Option<V>> = vec![None; n];
+        let mut chain: Vec<u32> = Vec::new();
+        for &start in &replaced_ids {
+            if resolved[start as usize].is_some() {
+                continue;
+            }
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                in_valid.fill(0);
+                stamp = 1;
+            }
+            chain.clear();
+            let mut cur = start;
+            let target = loop {
+                if let Some(done) = resolved[cur as usize] {
+                    break done;
+                }
+                let Some(next) = replacements[cur as usize] else {
+                    break V::Inst(cur);
+                };
+                if in_valid[cur as usize] == stamp {
+                    // Defensive cycle break (SSA intra-block chains are acyclic).
+                    break V::Inst(cur);
+                }
+                in_valid[cur as usize] = stamp;
+                chain.push(cur);
+                stats.resolve_steps += 1;
+                match next {
+                    V::Inst(nid) => cur = nid,
+                    other => break other,
+                }
+            };
+            for &id in &chain {
+                resolved[id as usize] = Some(target);
+            }
+        }
+        let resolve = |v: V| match v {
+            V::Inst(id) => resolved[id as usize].unwrap_or(v),
+            _ => v,
+        };
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                map_operands(&mut self.insts[p as usize].op, resolve);
+            }
+            for &id in &blk.body {
+                map_operands(&mut self.insts[id as usize].op, resolve);
+            }
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(c, ..)) = &mut blk.term {
+                *c = resolve(*c);
+            }
+        }
+        stats.changed = true;
+        stats
     }
 
     /// Per function: what a call of it does.
