@@ -189,7 +189,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
     // SAFETY: a plain query of a live resource.
-    register_owned(unsafe { resource.GetGPUVirtualAddress() }, bytes, pool);
+    owned_range(unsafe { resource.GetGPUVirtualAddress() }, bytes, pool);
     tag(resource, pool, place_of(heap), bytes);
 }
 
@@ -216,7 +216,7 @@ static OWNED: std::sync::Mutex<Vec<(u64, u64, &'static str)>> = std::sync::Mutex
 const OWNED_MOST: usize = 262_144;
 
 /// Counts the range at `gpu` of `bytes` into the pool `pool` among the layer's own.
-fn register_owned(gpu: u64, bytes: u64, pool: Pool) {
+pub(crate) fn owned_range(gpu: u64, bytes: u64, pool: Pool) {
     if gpu == 0 || bytes == 0 {
         return;
     }
@@ -230,7 +230,8 @@ fn register_owned(gpu: u64, bytes: u64, pool: Pool) {
 /// own allocations (the last [`OWNED_MOST`] made).
 pub(crate) fn near_owned(va: u64) -> String {
     let owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
-    let mut nearest: Option<(u64, &'static str)> = None;
+    let mut below: Option<(u64, &'static str)> = None;
+    let mut above: Option<(u64, &'static str)> = None;
     for &(start, bytes, name) in owned.iter() {
         let end = start + bytes;
         if va >= start && va < end {
@@ -238,15 +239,26 @@ pub(crate) fn near_owned(va: u64) -> String {
         }
         if va >= end {
             let past = va - end;
-            if nearest.is_none_or(|(most, _)| past < most) {
-                nearest = Some((past, name));
+            if below.is_none_or(|(most, _)| past < most) {
+                below = Some((past, name));
+            }
+        } else {
+            let before = start - va;
+            if above.is_none_or(|(most, _)| before < most) {
+                above = Some((before, name));
             }
         }
     }
-    match nearest {
-        Some((past, name)) => format!("; the layer's {name} ends {past:#x} below it"),
-        None => String::new(),
+    let mut text = format!("; the layer's {} allocations: ", owned.len());
+    match below {
+        Some((past, name)) => text.push_str(&format!("the nearest below ends {past:#x} before it ({name})")),
+        None => text.push_str("none below"),
     }
+    match above {
+        Some((before, name)) => text.push_str(&format!(", the nearest above starts {before:#x} after it ({name})")),
+        None => text.push_str(", none above"),
+    }
+    text
 }
 
 /// A heap [`heap_of_pieces`] counted was released.

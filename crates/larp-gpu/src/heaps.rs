@@ -640,6 +640,8 @@ fn place_in(
     }
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);
+    // SAFETY: a plain query of a live buffer.
+    crate::hostmem::owned_range(unsafe { buffer.GetGPUVirtualAddress() }, len, pool);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
     Some(buffer)
 }
