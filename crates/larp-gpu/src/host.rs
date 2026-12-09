@@ -11333,6 +11333,7 @@ impl Host {
                 }
                 text.push_str(&crate::shadow::near(va));
                 text.push_str(&crate::descriptor::host::near_heaps(va));
+                text.push_str(&crate::hostmem::near_owned(va));
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.

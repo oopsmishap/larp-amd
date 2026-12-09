@@ -188,6 +188,8 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
+    // SAFETY: a plain query of a live resource.
+    register_owned(unsafe { resource.GetGPUVirtualAddress() }, bytes, pool);
     tag(resource, pool, place_of(heap), bytes);
 }
 
@@ -203,6 +205,48 @@ pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
 /// [`heap_of_pieces_gone`] when it is released.
 pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {
     HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// The GPU ranges of the layer's own allocations, for device-removed reports: an
+/// address no live D3D12 allocation owns may still be one of ours, its memory given
+/// back. The last [`OWNED_MOST`] made are kept; a range is never removed.
+static OWNED: std::sync::Mutex<Vec<(u64, u64, &'static str)>> = std::sync::Mutex::new(Vec::new());
+
+/// How many of the layer's allocations [`near_owned`] can place an address in.
+const OWNED_MOST: usize = 262_144;
+
+/// Counts the range at `gpu` of `bytes` into the pool `pool` among the layer's own.
+fn register_owned(gpu: u64, bytes: u64, pool: Pool) {
+    if gpu == 0 || bytes == 0 {
+        return;
+    }
+    let mut owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
+    if owned.len() < OWNED_MOST {
+        owned.push((gpu, bytes, pool.name()));
+    }
+}
+
+/// For device-removed reports: where host GPU address `va` lies against the layer's
+/// own allocations (the last [`OWNED_MOST`] made).
+pub(crate) fn near_owned(va: u64) -> String {
+    let owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut nearest: Option<(u64, &'static str)> = None;
+    for &(start, bytes, name) in owned.iter() {
+        let end = start + bytes;
+        if va >= start && va < end {
+            return format!("; inside the layer's {name} ({:#x} into {bytes:#x} bytes)", va - start);
+        }
+        if va >= end {
+            let past = va - end;
+            if nearest.is_none_or(|(most, _)| past < most) {
+                nearest = Some((past, name));
+            }
+        }
+    }
+    match nearest {
+        Some((past, name)) => format!("; the layer's {name} ends {past:#x} below it"),
+        None => String::new(),
+    }
 }
 
 /// A heap [`heap_of_pieces`] counted was released.
