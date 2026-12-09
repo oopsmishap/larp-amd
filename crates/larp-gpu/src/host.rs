@@ -17433,3 +17433,92 @@ fn pump() {
         }
     }
 }
+
+#[derive(Clone, Copy)]
+enum MipsStep {
+    Upload(usize),
+    Copy { from: usize, into: usize },
+}
+
+/// Per-texture wave usage tracker for [`emit_mips_waves`].
+#[derive(Clone, Copy)]
+struct MipsWaveSlot {
+    wave: u32,
+    state: D3D12_RESOURCE_STATES,
+}
+
+impl MipsWaveSlot {
+    fn new(state: D3D12_RESOURCE_STATES) -> Self {
+        Self { wave: 0, state }
+    }
+
+    #[inline]
+    fn conflicts(&self, wave_gen: u32, needed: D3D12_RESOURCE_STATES) -> bool {
+        self.wave == wave_gen && self.state != needed
+    }
+
+    #[inline]
+    fn mark(&mut self, wave_gen: u32, state: D3D12_RESOURCE_STATES) {
+        self.wave = wave_gen;
+        self.state = state;
+    }
+}
+
+/// Production wave-batching scheduler shared by [`Host::mips_send`] and unit tests.
+fn emit_mips_waves(
+    states: &mut [D3D12_RESOURCE_STATES],
+    steps: &[MipsStep],
+    mut on_wave: impl FnMut(&[(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)], &[usize]),
+) {
+    let mut slots: Vec<MipsWaveSlot> = states.iter().copied().map(MipsWaveSlot::new).collect();
+    let mut barriers: Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> = Vec::new();
+    let mut wave_steps: Vec<usize> = Vec::new();
+    let mut wave_gen: u32 = 1;
+
+    let move_to = |states: &mut [D3D12_RESOURCE_STATES],
+                   barriers: &mut Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+                   i: usize,
+                   to: D3D12_RESOURCE_STATES| {
+        if states[i] != to {
+            barriers.push((i, states[i], to));
+            states[i] = to;
+        }
+    };
+
+    for (step_idx, &step) in steps.iter().enumerate() {
+        match step {
+            MipsStep::Upload(i) => {
+                if slots[i].conflicts(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST) {
+                    on_wave(&barriers, &wave_steps);
+                    barriers.clear();
+                    wave_steps.clear();
+                    wave_gen += 1;
+                }
+                move_to(states, &mut barriers, i, D3D12_RESOURCE_STATE_COPY_DEST);
+                slots[i].mark(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST);
+                wave_steps.push(step_idx);
+            }
+            MipsStep::Copy { from, into } => {
+                if from == into {
+                    continue;
+                }
+                if slots[from].conflicts(wave_gen, D3D12_RESOURCE_STATE_COPY_SOURCE)
+                    || slots[into].conflicts(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST)
+                {
+                    on_wave(&barriers, &wave_steps);
+                    barriers.clear();
+                    wave_steps.clear();
+                    wave_gen += 1;
+                }
+                move_to(states, &mut barriers, from, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                move_to(states, &mut barriers, into, D3D12_RESOURCE_STATE_COPY_DEST);
+                slots[from].mark(wave_gen, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                slots[into].mark(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST);
+                wave_steps.push(step_idx);
+            }
+        }
+    }
+    if !barriers.is_empty() || !wave_steps.is_empty() {
+        on_wave(&barriers, &wave_steps);
+    }
+}

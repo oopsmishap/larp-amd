@@ -1145,6 +1145,11 @@ mod clamp_shader_tests {
             assert_eq!(*wrap_budget_p.add(0), 1u32 << 27, "budget must saturate at BUDGET");
             assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
             assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
+        }
+    }
+}
+
+#[cfg(test)]
 mod guarded_tests {
     use super::*;
 

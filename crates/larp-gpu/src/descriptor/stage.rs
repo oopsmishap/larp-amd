@@ -2177,7 +2177,14 @@ fn sweep_table_incremental(
         let p = (start + offset) % PAGES;
         next_cursor = (p + 1) % PAGES;
         let Some(page) = table.0[p].get() else { continue };
-        for (n, e) in page.iter().enumerate() {
+        if page.live.load(Acquire) == 0 {
+            swept += 1;
+            if swept >= budget {
+                break;
+            }
+            continue;
+        }
+        for (n, e) in page.entries.iter().enumerate() {
             let used = e.used.load(Relaxed);
             if used == 0 {
                 continue;
@@ -2199,6 +2206,7 @@ fn sweep_table_incremental(
             // ends.
             e.view.store(std::ptr::null_mut(), Release);
             if let Some(kept) = held.take() {
+                page.live.fetch_sub(1, Release);
                 count(let_go);
                 if kept.range.is_some()
                     && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()

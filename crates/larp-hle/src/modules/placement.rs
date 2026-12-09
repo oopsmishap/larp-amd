@@ -266,7 +266,7 @@ const AUTO_BIND_MIN_LOGICAL_CPUS: u32 = 10;
 const AUTO_BG_MIN_LOGICAL_CPUS: u32 = 2;
 
 /// What `LARP_CORES` asks for (the module's text).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Fast { explicit: bool },
     Title,
@@ -277,15 +277,7 @@ enum Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
-            Ok("title") => Mode::Title,
-            Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
-            Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
-                Mode::Fast
-            }
-        };
+        let mode = parse_mode(std::env::var_os("LARP_CORES").as_deref());
         if mode == Mode::Free {
             tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
         }
@@ -474,22 +466,34 @@ static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 fn apply_high_perf_qos(thread: *mut c_void) {
     #[cfg(windows)]
     unsafe {
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::Threading::{
-            SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
-            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
-            ThreadPowerThrottling,
-        };
-        let state = THREAD_POWER_THROTTLING_STATE {
-            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask: 0,
+        #[repr(C)]
+        struct ThreadPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+        const THREAD_POWER_THROTTLING: u32 = 4;
+        const THREAD_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+        const THREAD_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetThreadInformation(
+                thread: *mut c_void,
+                class: u32,
+                info: *const c_void,
+                size: u32,
+            ) -> i32;
+        }
+        let state = ThreadPowerThrottlingState {
+            version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            state_mask: 0,
         };
         let _ = SetThreadInformation(
-            HANDLE(thread),
-            ThreadPowerThrottling,
+            thread,
+            THREAD_POWER_THROTTLING,
             (&raw const state).cast(),
-            std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+            std::mem::size_of::<ThreadPowerThrottlingState>() as u32,
         );
     }
     #[cfg(not(windows))]

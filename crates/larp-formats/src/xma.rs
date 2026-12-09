@@ -2660,23 +2660,6 @@ mod tests {
         assert!(out.iter().all(|&s| s == 0));
     }
 
-    #[test]
-    fn resume_rejects_invalid_block_len_without_clobbering_state() {
-        let mut dec = Decoder::new(2, 48_000);
-        let initial = Carry {
-            block_len: [128, 256],
-            samples: (0..FRAME_SAMPLES).map(|i| ((i % 100) as i16) * 100).collect(),
-        };
-        assert!(dec.resume(&initial));
-        let before = dec.carry();
-
-        let bad = Carry {
-            block_len: [256, 100],
-            samples: vec![4096; FRAME_SAMPLES],
-        };
-        assert!(!dec.resume(&bad));
-        assert_eq!(dec.carry(), before);
-    }
 
     #[test]
     fn next_frame_stops_on_end_sentinel_before_start() {

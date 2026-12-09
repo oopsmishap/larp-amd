@@ -712,7 +712,7 @@ mod tests {
                 let (trace, exit) = (s.m.new_block(), s.m.new_block());
                 s.m.terminate(b, Term::CondBr(valid, trace, exit));
                 let handle = s.rtas_handle(0);
-                let flags = s.m.i32(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+                let flags = s.m.i32(0x200);
                 let rq = s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
                 emit_trace_ray_inline(
                     &mut s,
@@ -767,7 +767,8 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::*;
         use windows::core::Interface;
 
-        use crate::emit::host::{GPU_TEST_LOCK, Host};
+        use crate::emit::host::Host;
+        static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
         fn open_device(warp: bool) -> Result<Host, String> {
             let err = |e: windows::core::Error| e.message().to_string();

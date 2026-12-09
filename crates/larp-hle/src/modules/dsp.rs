@@ -863,7 +863,7 @@ mod tests {
         let hr = XDspConnectWithMaximumStreamLimit(dsp_mem.as_mut_ptr().cast(), dsp_mem.len() as u32, 1, 4, 2, &mut dsp);
         assert_eq!(hr, S_OK);
         let ir = vec![0.5f32; FFT_SIZE];
-        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
         let mut status = std::ptr::null();
         let mut stream = std::ptr::null_mut();
         assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
